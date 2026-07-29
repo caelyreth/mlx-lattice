@@ -99,8 +99,21 @@ void write_generative_relation(
     // support. Reuse the first output row emitted for each unique coordinate
     // and route every contributing (input, kernel) edge to it; the native CSR
     // accumulation then sums their features exactly.
-    std::unordered_map<Coord, int32_t, CoordHash> out_rows;
-    out_rows.reserve(values.size() * offsets.size());
+    // Flat open-addressed coordinate -> output-row table. A node-based
+    // unordered_map allocates once per unique coordinate and chases a pointer
+    // on every probe; the generated support here is up to rows * kernel_count
+    // entries, so the allocator dominated the build. Probe a power-of-two
+    // table and compare through out_values instead, which is the same trick
+    // the Metal builders use (see insert_coord_row_hash in
+    // native/features/coordinates/metal/common.metal).
+    const std::size_t pair_count = values.size() * offsets.size();
+    std::size_t table_capacity = 1;
+    while (table_capacity < std::max<std::size_t>(pair_count * 2, 1)) {
+        table_capacity <<= 1;
+    }
+    const std::size_t table_mask = table_capacity - 1;
+    std::vector<int32_t> table(table_capacity, -1);
+    const CoordHash hasher;
 
     for (int in_row = 0; in_row < int(values.size()); ++in_row) {
         auto coord = values[in_row];
@@ -112,14 +125,21 @@ void write_generative_relation(
                 coord[2] * stride[1] + offset[1],
                 coord[3] * stride[2] + offset[2],
             };
-            auto found = out_rows.find(candidate);
-            int32_t out_row;
-            if (found == out_rows.end()) {
-                out_row = static_cast<int32_t>(out_values.size());
-                out_rows.emplace(candidate, out_row);
-                out_values.push_back(candidate);
-            } else {
-                out_row = found->second;
+            std::size_t slot = hasher(candidate) & table_mask;
+            int32_t out_row = -1;
+            while (true) {
+                const int32_t stored = table[slot];
+                if (stored < 0) {
+                    out_row = static_cast<int32_t>(out_values.size());
+                    table[slot] = out_row;
+                    out_values.push_back(candidate);
+                    break;
+                }
+                if (out_values[static_cast<std::size_t>(stored)] == candidate) {
+                    out_row = stored;
+                    break;
+                }
+                slot = (slot + 1) & table_mask;
             }
             edges.push_back({
                 static_cast<int32_t>(in_row),
@@ -131,14 +151,29 @@ void write_generative_relation(
 
     // write_map_rows builds the output CSR row_offsets assuming edges are in
     // non-decreasing out_row order. Deduping reuses earlier output rows, so the
-    // edges are emitted in input order and must be re-sorted by out_row (stable
-    // to keep a deterministic per-row contributor order for reproducible fp16
-    // accumulation) before the CSR is written.
-    std::stable_sort(
-        edges.begin(), edges.end(), [](const Edge& lhs, const Edge& rhs) {
-            return lhs[1] < rhs[1];
+    // edges are emitted in input order and must be re-grouped by out_row
+    // (stable, to keep a deterministic per-row contributor order for
+    // reproducible fp16 accumulation) before the CSR is written.
+    //
+    // Counting sort rather than std::stable_sort: out_row is already a dense
+    // index into out_values, so bucketing is O(E + out_count) instead of
+    // O(E log E), and appending in emission order preserves stability exactly.
+    {
+        std::vector<int32_t> bucket(out_values.size() + 1, 0);
+        for (const auto& edge : edges) {
+            ++bucket[static_cast<std::size_t>(edge[1]) + 1];
         }
-    );
+        for (std::size_t index = 1; index < bucket.size(); ++index) {
+            bucket[index] += bucket[index - 1];
+        }
+        std::vector<Edge> grouped(edges.size());
+        for (const auto& edge : edges) {
+            auto& cursor = bucket[static_cast<std::size_t>(edge[1])];
+            grouped[static_cast<std::size_t>(cursor)] = edge;
+            ++cursor;
+        }
+        edges.swap(grouped);
+    }
 
     write_map_rows(outputs, edges, int(out_values.size()));
     write_coords(outputs[RelationOutCoords], out_values, coords.dtype());
