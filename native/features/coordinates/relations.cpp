@@ -607,7 +607,15 @@ NativeKernelRelation make_generative_relation(
     auto rows = coords.shape(0);
     auto kernel_count = int(offsets.size());
     auto pair_count = rows * kernel_count;
-    auto device = coord_device();
+    // The generative transpose builder must collapse coincident generated
+    // coordinates (e.g. the Level-8 generator's 2x2x2 / stride-1 upsample,
+    // where all 8 taps overlap into one merged support). Only the CPU builder
+    // (write_generative_relation) performs this hash merge; the Metal builder
+    // emits one row per (input, tap) with no dedup. Build this relation on the
+    // CPU regardless of the default device so the merged support is exact. The
+    // relation is cached per coordinate map, so this runs once per frame and
+    // its small integer index outputs are copied to the GPU on first use.
+    auto device = mx::Device::cpu;
     auto outputs = make_relation_outputs(
         relation_output_spec(pair_count, pair_count, coords.dtype()),
         std::make_shared<GenerativeKernelRelation>(

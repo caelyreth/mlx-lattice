@@ -93,24 +93,52 @@ void write_generative_relation(
     edges.reserve(values.size() * offsets.size());
     out_values.reserve(values.size() * offsets.size());
 
+    // Coincident generated coordinates (common when stride < kernel size, e.g.
+    // the Level-8 generator's 2x2x2 / stride-1 transpose) must collapse to a
+    // single output row so downstream submanifold layers see the merged
+    // support. Reuse the first output row emitted for each unique coordinate
+    // and route every contributing (input, kernel) edge to it; the native CSR
+    // accumulation then sums their features exactly.
+    std::unordered_map<Coord, int32_t, CoordHash> out_rows;
+    out_rows.reserve(values.size() * offsets.size());
+
     for (int in_row = 0; in_row < int(values.size()); ++in_row) {
         auto coord = values[in_row];
         for (int kernel = 0; kernel < int(offsets.size()); ++kernel) {
             auto offset = offsets[kernel];
-            auto out_row = int(out_values.size());
-            out_values.push_back({
+            Coord candidate{
                 coord[0],
                 coord[1] * stride[0] + offset[0],
                 coord[2] * stride[1] + offset[1],
                 coord[3] * stride[2] + offset[2],
-            });
+            };
+            auto found = out_rows.find(candidate);
+            int32_t out_row;
+            if (found == out_rows.end()) {
+                out_row = static_cast<int32_t>(out_values.size());
+                out_rows.emplace(candidate, out_row);
+                out_values.push_back(candidate);
+            } else {
+                out_row = found->second;
+            }
             edges.push_back({
                 static_cast<int32_t>(in_row),
-                static_cast<int32_t>(out_row),
+                out_row,
                 static_cast<int32_t>(kernel),
             });
         }
     }
+
+    // write_map_rows builds the output CSR row_offsets assuming edges are in
+    // non-decreasing out_row order. Deduping reuses earlier output rows, so the
+    // edges are emitted in input order and must be re-sorted by out_row (stable
+    // to keep a deterministic per-row contributor order for reproducible fp16
+    // accumulation) before the CSR is written.
+    std::stable_sort(
+        edges.begin(), edges.end(), [](const Edge& lhs, const Edge& rhs) {
+            return lhs[1] < rhs[1];
+        }
+    );
 
     write_map_rows(outputs, edges, int(out_values.size()));
     write_coords(outputs[RelationOutCoords], out_values, coords.dtype());

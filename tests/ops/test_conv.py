@@ -510,6 +510,70 @@ def test_conv3d_generic_supports_float16() -> None:
     )
 
 
+def test_subm_conv3d_fp16_rectangular_out_channels_matches_fp32(
+    selected_backend,
+) -> None:
+    # 64 -> 14 submanifold conv exercises the vectorized-input-channel fp16
+    # kernel (sparse_relation_conv_f16_i32_cinvec) selected for output widths
+    # outside the {16,32,64} dense/cout16 tiles. Its result must match a full
+    # fp32 reference within fp16 tolerance and preserve the input support.
+    if selected_backend.name != 'metal':
+        pytest.skip('vectorized fp16 relation kernel is Metal-only')
+    rows = 4096
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis, zeros, zeros), axis=1)
+    key = mx.random.key(0)
+    feats32 = mx.random.normal((rows, 64), key=key)
+    weight32 = mx.random.normal((14, 3, 3, 3, 64), key=mx.random.key(1))
+
+    reference = subm_conv3d(
+        SparseTensor(coords, feats32), weight32, kernel_size=3
+    )
+    result = subm_conv3d(
+        SparseTensor(coords, feats32.astype(mx.float16)),
+        weight32.astype(mx.float16),
+        kernel_size=3,
+    )
+    mx.eval(reference.feats, result.feats)
+
+    assert result.feats.dtype == mx.float16
+    assert tuple(result.feats.shape) == (rows, 14)
+    scale = float(mx.max(mx.abs(reference.feats)).item())
+    error = float(
+        mx.max(
+            mx.abs(result.feats.astype(mx.float32) - reference.feats)
+        ).item()
+    )
+    assert error <= 0.05 * scale
+
+
+def test_generative_conv_transpose3d_merges_coincident_output_coords(
+    selected_backend,
+) -> None:
+    # A 2x2x2 / stride-1 generative transpose maps every input voxel to eight
+    # overlapping output coordinates. The generated support must collapse those
+    # duplicates to the set of unique coordinates (with contributions summed),
+    # not emit eight rows per input.
+    coords = mx.array(
+        [[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, 1, 0, 0]],
+        dtype=mx.int32,
+    )
+    x = SparseTensor(coords, mx.ones((4, 64), dtype=mx.float16))
+    weight = mx.ones((64, 2, 2, 2, 64), dtype=mx.float16)
+
+    out = generative_conv_transpose3d(x, weight, kernel_size=2, stride=1)
+    mx.eval(out.feats)
+
+    produced = active_coords(out)
+    unique = {tuple(row) for row in produced}
+    assert len(produced) == len(unique)
+    # Four unit voxels, each expanded by the eight {0,1}^3 taps of a stride-1
+    # 2x2x2 transpose, cover 20 distinct output coordinates after the overlap
+    # is merged (a naive per-tap emission would produce 4 * 8 = 32 rows).
+    assert len(produced) == 20
+
+
 @pytest.mark.parametrize('bits', [4, 8])
 def test_packed_quantized_convolution_matches_dequantized_contract(
     bits: int,

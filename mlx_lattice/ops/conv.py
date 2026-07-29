@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import weakref
 from collections.abc import Sequence
 
 import mlx.core as mx
@@ -33,6 +34,51 @@ __all__ = [
     'normalized_subm_conv3d',
     'subm_conv3d',
 ]
+
+
+# The weight-normalized convolution denominator convolves unit features with
+# ``weight ** 2``. ``mx.square(weight)`` allocates a fresh array on every call,
+# which misses the identity-keyed packed-weight cache in ``mapped_conv_weight``
+# and forces the 5-D -> (K, Ci, Co) repack (and any tensor-path preprocessing)
+# on every forward. Cache the squared weight by the source weight's identity so
+# repeated inference over a stable ``nn.Module`` weight reuses one array.
+_SQUARED_WEIGHT_CACHE: dict[
+    int,
+    tuple[
+        weakref.ReferenceType[mx.array], tuple[int, ...], mx.Dtype, mx.array
+    ],
+] = {}
+
+
+def _squared_weight(weight: mx.array) -> mx.array:
+    cache_key = id(weight)
+    shape = tuple(int(dim) for dim in weight.shape)
+    cached = _SQUARED_WEIGHT_CACHE.get(cache_key)
+    if cached is not None:
+        cached_ref, cached_shape, cached_dtype, cached_value = cached
+        if (
+            cached_ref() is weight
+            and cached_shape == shape
+            and cached_dtype == weight.dtype
+        ):
+            return cached_value
+
+    squared = mx.square(weight)
+
+    def clear_cached_weight(
+        ref: weakref.ReferenceType[mx.array], key: int = cache_key
+    ) -> None:
+        cached_entry = _SQUARED_WEIGHT_CACHE.get(key)
+        if cached_entry is not None and cached_entry[0] is ref:
+            _SQUARED_WEIGHT_CACHE.pop(key, None)
+
+    _SQUARED_WEIGHT_CACHE[cache_key] = (
+        weakref.ref(weight, clear_cached_weight),
+        shape,
+        weight.dtype,
+        squared,
+    )
+    return squared
 
 
 @lattice_lowering
@@ -754,7 +800,7 @@ def _normalized_relation_conv(
     unit = x.replace(feats=mx.ones_like(x.feats))
     denominator = _relation_conv(
         unit,
-        mx.square(weight),
+        _squared_weight(weight),
         None,
         spec,
         map_kind=map_kind,

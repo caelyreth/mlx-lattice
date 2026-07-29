@@ -665,6 +665,113 @@ using namespace metal;
     (void)out_rows;
 }
 
+// Vectorized-over-input-channel fp16 forward kernel for arbitrary output
+// channel counts (including non-multiples of 4/16 such as 14). One thread per
+// (out_row, out_channel) element, identical f32 accumulation order to the
+// scalar ``sparse_relation_conv_f16_i32`` kernel, but the inner in-channel loop
+// is unrolled by four with vector feature loads. This keeps rectangular output
+// heads (e.g. 64->14) off the fully-scalar path without requiring a cooperative
+// tensor kernel or padding the output width to a supported {16,32,64} tile.
+[[kernel]] void sparse_relation_conv_f16_i32_cinvec(
+    device const half* feats [[buffer(0)]],
+    device const half* weights [[buffer(1)]],
+    device const int* in_rows [[buffer(2)]],
+    device const int* out_rows [[buffer(3)]],
+    device const int* kernel_ids [[buffer(4)]],
+    device const int* counts [[buffer(5)]],
+    device const int* row_offsets [[buffer(6)]],
+    device half* out [[buffer(7)]],
+    constant const int& edge_capacity [[buffer(8)]],
+    constant const int& out_capacity [[buffer(9)]],
+    constant const int& in_channels [[buffer(10)]],
+    constant const int& out_channels [[buffer(11)]],
+    constant const int& feat_s0 [[buffer(12)]],
+    constant const int& feat_s1 [[buffer(13)]],
+    constant const int& weight_s0 [[buffer(14)]],
+    constant const int& weight_s1 [[buffer(15)]],
+    constant const int& weight_s2 [[buffer(16)]],
+    constant const int& weight_s3 [[buffer(17)]],
+    constant const int& weight_s4 [[buffer(18)]],
+    constant const int& weight_layout [[buffer(19)]],
+    constant const int& kernel_x [[buffer(20)]],
+    constant const int& kernel_y [[buffer(21)]],
+    constant const int& kernel_z [[buffer(22)]],
+    uint elem [[thread_position_in_grid]]
+) {
+    int total = out_capacity * out_channels;
+    if (elem >= uint(total)) {
+        return;
+    }
+
+    int out_row = int(elem) / out_channels;
+    int co = int(elem) - out_row * out_channels;
+    int out_count = min(counts[1], out_capacity);
+    if (out_row >= out_count) {
+        out[elem] = half(0.0h);
+        return;
+    }
+
+    // Weight elements for a fixed (kernel_id, co) across consecutive input
+    // channels are separated by a constant stride in both supported layouts
+    // (kernel-major: weight_s1; dense o_xyz_i: weight_s4), so the per-channel
+    // offset is base + ci * weight_ci_stride.
+    int weight_ci_stride = (weight_layout == 0) ? weight_s1 : weight_s4;
+
+    int edge_count = min(counts[0], edge_capacity);
+    int channel_vec = in_channels & ~3;
+    float acc = 0.0f;
+    for (int edge = row_offsets[out_row]; edge < row_offsets[out_row + 1];
+         ++edge) {
+        if (edge < 0 || edge >= edge_count) {
+            continue;
+        }
+        int in_row = in_rows[edge];
+        int kernel_id = kernel_ids[edge];
+        if (in_row < 0 || kernel_id < 0) {
+            continue;
+        }
+        int feat_base = in_row * feat_s0;
+        int weight_base = sparse_conv_weight_offset(
+            kernel_id,
+            0,
+            co,
+            weight_layout,
+            kernel_x,
+            kernel_y,
+            kernel_z,
+            weight_s0,
+            weight_s1,
+            weight_s2,
+            weight_s3,
+            weight_s4
+        );
+        int ci = 0;
+        for (; ci < channel_vec; ci += 4) {
+            int fb = feat_base + ci * feat_s1;
+            int wb = weight_base + ci * weight_ci_stride;
+            float4 feat4 = float4(
+                float(feats[fb]),
+                float(feats[fb + feat_s1]),
+                float(feats[fb + 2 * feat_s1]),
+                float(feats[fb + 3 * feat_s1])
+            );
+            float4 weight4 = float4(
+                float(weights[wb]),
+                float(weights[wb + weight_ci_stride]),
+                float(weights[wb + 2 * weight_ci_stride]),
+                float(weights[wb + 3 * weight_ci_stride])
+            );
+            acc += dot(feat4, weight4);
+        }
+        for (; ci < in_channels; ++ci) {
+            acc += float(feats[feat_base + ci * feat_s1]) *
+                   float(weights[weight_base + ci * weight_ci_stride]);
+        }
+    }
+    out[elem] = half(acc);
+    (void)out_rows;
+}
+
 [[kernel]] void sparse_relation_conv_f16_i32_cout16(
     device const half* feats [[buffer(0)]],
     device const half* weights [[buffer(1)]],

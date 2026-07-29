@@ -155,6 +155,14 @@ LogicalResult verifyF64Triple(
     return success();
 }
 
+// Feature tensors may carry either f32 (canonical) or f16 elements. The
+// gameleon fp16 inference path lowers feature-carrying ops to f16 in memory
+// while preserving the canonical_f32 accumulation contract inside the kernels,
+// so the dialect verifier accepts either float element type for features.
+inline bool isFeatureElementType(mlir::Type elementType) {
+    return elementType.isF32() || elementType.isF16();
+}
+
 LogicalResult verifyRank2F32(
     Operation* op,
     RankedTensorType type,
@@ -169,8 +177,8 @@ LogicalResult verifyRank2F32(
         return op->emitOpError()
                << name << " must have trailing dimension " << trailingDim;
     }
-    if (!type.getElementType().isF32()) {
-        return op->emitOpError() << name << " must use f32 elements";
+    if (!isFeatureElementType(type.getElementType())) {
+        return op->emitOpError() << name << " must use f16 or f32 elements";
     }
     return success();
 }
@@ -823,8 +831,8 @@ LogicalResult VoxelizeOp::verify() {
     if (failed(verifyRank2F32(getOperation(), featuresType, "features"))) {
         return failure();
     }
-    if (!featuresType.getElementType().isF32()) {
-        return emitOpError("features must use f32 elements");
+    if (!isFeatureElementType(featuresType.getElementType())) {
+        return emitOpError("features must use f16 or f32 elements");
     }
     if (pointsType.hasStaticShape() && featuresType.hasStaticShape() &&
         pointsType.getDimSize(0) != featuresType.getDimSize(0)) {
@@ -962,8 +970,8 @@ LogicalResult ElementwiseOp::verify() {
         )) {
         return failure();
     }
-    if (!inputType.getElementType().isF32()) {
-        return emitOpError("input and result must use f32 elements");
+    if (!isFeatureElementType(inputType.getElementType())) {
+        return emitOpError("input and result must use f16 or f32 elements");
     }
     if (!kind || (kind.getValue() != "exp" && kind.getValue() != "round")) {
         return emitOpError("kind must be exp or round");
@@ -981,8 +989,8 @@ LogicalResult SoftmaxOp::verify() {
         )) {
         return failure();
     }
-    if (!inputType.getElementType().isF32()) {
-        return emitOpError("input and result must use f32 elements");
+    if (!isFeatureElementType(inputType.getElementType())) {
+        return emitOpError("input and result must use f16 or f32 elements");
     }
     if (!axis || (axis.getInt() != -1 && axis.getInt() != 1)) {
         return emitOpError("axis must select the final feature dimension");

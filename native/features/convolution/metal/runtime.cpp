@@ -443,7 +443,13 @@ void eval(
     } else if (use_vec4) {
         kernel_name = "sparse_relation_conv_f32_i32_vec4";
     } else if (fp16) {
-        kernel_name = "sparse_relation_conv_f16_i32";
+        // Vectorize over input channels when the width is a multiple of four.
+        // This keeps rectangular output heads (e.g. 64->14) that miss the
+        // {16,32,64} dense/cout16 tiles off the fully-scalar kernel while
+        // preserving its exact per-element f32 accumulation order.
+        kernel_name = (shape.in_channels % 4 == 0)
+                          ? "sparse_relation_conv_f16_i32_cinvec"
+                          : "sparse_relation_conv_f16_i32";
     } else if (use_gather) {
         kernel_name = "sparse_relation_conv_f32_i32";
     }
