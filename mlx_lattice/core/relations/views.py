@@ -484,22 +484,19 @@ class KernelRelation:
         sorted_kv_out_in_map = mx.contiguous(
             mx.transpose(sorted_out_in_map)
         )
-        tile_count = (int(view.out_in_map.shape[0]) + 63) // 64
-        words = []
-        for word in range(4):
-            word_masks = mx.zeros((tile_count,), dtype=mx.int32)
-            for row_offset in range(word * 16, (word + 1) * 16):
-                rows = (
-                    mx.arange(tile_count, dtype=mx.int32) * 64 + row_offset
-                )
-                valid = rows < int(view.out_in_map.shape[0])
-                clipped = mx.minimum(
-                    rows, int(view.out_in_map.shape[0]) - 1
-                )
-                masks = mx.where(valid, row_masks[sorted_rows[clipped]], 0)
-                word_masks = mx.bitwise_or(word_masks, masks)
-            words.append(word_masks)
-        tile_masks = mx.reshape(mx.stack(words, axis=1), (-1,))
+        # Tile masks are the OR of each 16-row group's kernel bitmask, laid
+        # out as 4 words per 64-row tile. Build them as a shaped tree
+        # reduction rather than a Python loop over row offsets: the loop form
+        # emitted ~576 MLX ops regardless of row count, which dominated
+        # map-build time with launch overhead (a fixed ~4 ms at N=600k).
+        rows = int(view.out_in_map.shape[0])
+        tile_count = (rows + 63) // 64
+        padded = mx.pad(row_masks[sorted_rows], (0, tile_count * 64 - rows))
+        groups = mx.reshape(padded, (tile_count * 4, 16))
+        while groups.shape[1] > 1:
+            half = groups.shape[1] // 2
+            groups = mx.bitwise_or(groups[:, :half], groups[:, half:])
+        tile_masks = mx.reshape(groups, (-1,))
         sorted_view = RelationSortedImplicitGemmView(
             sorted_out_in_map=sorted_out_in_map,
             sorted_kv_out_in_map=sorted_kv_out_in_map,
