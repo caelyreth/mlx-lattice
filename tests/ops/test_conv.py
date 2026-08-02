@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from lattice_contract import submanifold_conv3d_f32_to_f64
 
@@ -792,6 +794,29 @@ def test_sorted_implicit_gemm_preserves_convolution_autodiff_contract(
     assert gradients[1].shape == weight.shape
     assert gradients[0].dtype == mx.float16
     assert gradients[1].dtype == mx.float16
+
+
+def test_sorted_submanifold_forward_omits_generic_relation_dependency(
+    selected_backend,
+    tmp_path: Path,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted implicit GEMM is Metal-only')
+    coords = mx.array(
+        [[0, index, 0, 0] for index in range(96)],
+        dtype=mx.int32,
+    )
+    x = SparseTensor(coords, mx.ones((96, 32), dtype=mx.float16))
+    weight = mx.ones((32, 3, 3, 3, 32), dtype=mx.float16)
+
+    out = subm_conv3d(x, weight, kernel_size=3)
+    graph_path = tmp_path / 'sorted_submanifold.dot'
+    mx.export_to_dot(str(graph_path), out.feats)
+    graph = graph_path.read_text(encoding='utf-8')
+
+    assert 'lattice::RelationImplicitGemmView' in graph
+    assert 'lattice::SparseConvFeaturesSortedImplicitGemm' in graph
+    assert 'lattice::GenericKernelRelation' not in graph
 
 
 def test_conv3d_automatic_dispatch_falls_back_for_unsupported_igemm_shape(

@@ -48,6 +48,15 @@ mx::array make_sparse_conv_features_weight_grad(
     SparseConvShape shape
 );
 
+// Keep generic relation views alive for differentiation without making their
+// lazy builders dependencies of the sorted TensorOps forward graph.
+struct SparseConvAutodiffPlan {
+    SparseRelationEdges edges;
+    mx::array counts;
+    mx::array output_row_offsets;
+    SparseConvPlan grouped;
+};
+
 class SparseConvFeatures final : public SparsePrimitive {
   public:
     SparseConvFeatures(
@@ -231,9 +240,10 @@ class SparseConvFeaturesSortedImplicitGemm final : public SparsePrimitive {
     SparseConvFeaturesSortedImplicitGemm(
         mx::Stream stream,
         SparseConvShape shape,
-        SparseConvPlan plan
+        SparseConvAutodiffPlan autodiff_plan
     )
-        : SparsePrimitive(stream), shape_(shape), plan_(std::move(plan)) {}
+        : SparsePrimitive(stream), shape_(shape),
+          autodiff_plan_(std::move(autodiff_plan)) {}
 
     void eval_cpu(
         const std::vector<mx::array>& inputs,
@@ -279,17 +289,22 @@ class SparseConvFeaturesSortedImplicitGemm final : public SparsePrimitive {
                 SparseConvSortedImplicitGemmView{
                     primals[2], primals[3], primals[4], primals[5]
                 },
-                SparseRelationEdges{primals[6], primals[7], primals[8]},
+                autodiff_plan_.edges,
                 SparseRelationContract{
-                    primals[9], shape_.out_capacity, shape_.n_kernels
+                    autodiff_plan_.counts, shape_.out_capacity, shape_.n_kernels
                 },
                 SparseRelationExecutionViews{
-                    SparseRelationCSRView{primals[10], primals[10]},
                     SparseRelationCSRView{
-                        plan_.in_row_offsets, plan_.in_edge_ids
+                        autodiff_plan_.output_row_offsets,
+                        autodiff_plan_.output_row_offsets
                     },
                     SparseRelationCSRView{
-                        plan_.kernel_row_offsets, plan_.kernel_edge_ids
+                        autodiff_plan_.grouped.in_row_offsets,
+                        autodiff_plan_.grouped.in_edge_ids
+                    },
+                    SparseRelationCSRView{
+                        autodiff_plan_.grouped.kernel_row_offsets,
+                        autodiff_plan_.grouped.kernel_edge_ids
                     },
                 },
                 shape_.store_sorted != 0
@@ -313,26 +328,26 @@ class SparseConvFeaturesSortedImplicitGemm final : public SparsePrimitive {
                 grads.push_back(make_sparse_conv_features_input_grad(
                     cotangents[0],
                     primals[1],
-                    primals[6],
-                    primals[7],
-                    primals[8],
-                    primals[9],
-                    primals[10],
-                    plan_.in_row_offsets,
-                    plan_.in_edge_ids,
+                    autodiff_plan_.edges.in_rows,
+                    autodiff_plan_.edges.out_rows,
+                    autodiff_plan_.edges.kernel_ids,
+                    autodiff_plan_.counts,
+                    autodiff_plan_.output_row_offsets,
+                    autodiff_plan_.grouped.in_row_offsets,
+                    autodiff_plan_.grouped.in_edge_ids,
                     shape_
                 ));
             } else if (argnum == 1) {
                 grads.push_back(make_sparse_conv_features_weight_grad(
                     primals[0],
                     cotangents[0],
-                    primals[6],
-                    primals[7],
-                    primals[8],
-                    primals[9],
-                    primals[10],
-                    plan_.kernel_row_offsets,
-                    plan_.kernel_edge_ids,
+                    autodiff_plan_.edges.in_rows,
+                    autodiff_plan_.edges.out_rows,
+                    autodiff_plan_.edges.kernel_ids,
+                    autodiff_plan_.counts,
+                    autodiff_plan_.output_row_offsets,
+                    autodiff_plan_.grouped.kernel_row_offsets,
+                    autodiff_plan_.grouped.kernel_edge_ids,
                     primals[1].shape(),
                     shape_
                 ));
@@ -354,7 +369,7 @@ class SparseConvFeaturesSortedImplicitGemm final : public SparsePrimitive {
 
   private:
     SparseConvShape shape_;
-    SparseConvPlan plan_;
+    SparseConvAutodiffPlan autodiff_plan_;
 };
 
 class SparseConvFeaturesSortedDirectReference final : public SparsePrimitive {
@@ -520,11 +535,16 @@ mx::array make_sparse_conv_features_sorted_implicit_gemm(
     auto primitive = std::make_shared<SparseConvFeaturesSortedImplicitGemm>(
         stream,
         shape,
-        SparseConvPlan{
-            views.input_csr.row_offsets,
-            views.input_csr.edge_ids,
-            views.kernel_csr.row_offsets,
-            views.kernel_csr.edge_ids,
+        SparseConvAutodiffPlan{
+            edges,
+            contract.counts,
+            views.output_csr.row_offsets,
+            SparseConvPlan{
+                views.input_csr.row_offsets,
+                views.input_csr.edge_ids,
+                views.kernel_csr.row_offsets,
+                views.kernel_csr.edge_ids,
+            },
         }
     );
     auto inputs = std::vector<mx::array>{
@@ -534,11 +554,6 @@ mx::array make_sparse_conv_features_sorted_implicit_gemm(
         mx::contiguous(sorted_view.sorted_kv_out_in_map, false, device),
         mx::contiguous(sorted_view.reorder_rows, false, device),
         mx::contiguous(sorted_view.tile_masks, false, device),
-        edges.in_rows,
-        edges.out_rows,
-        edges.kernel_ids,
-        contract.counts,
-        views.output_csr.row_offsets,
     };
     return mx::array::make_arrays(
         {mx::Shape{contract.out_capacity, shape.out_channels}},
