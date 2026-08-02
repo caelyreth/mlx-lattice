@@ -38,7 +38,7 @@ class LatticeProgram:
     plan: RuntimePlan
     weights: Mapping[str, mx.array]
     _sparse_input_cache: dict[
-        tuple[int, int, tuple[int, int, int]], SparseTensor
+        tuple[int, int, tuple[int, int, int], bool], SparseTensor
     ] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
@@ -59,9 +59,34 @@ class LatticeProgram:
     ) -> RuntimeValue | tuple[RuntimeValue, ...]:
         """Execute the lowered program with positional or named ABI inputs."""
 
+        return self._execute(args, kwargs, trusted_sparse_inputs=False)
+
+    def call_with_trusted_sparse_inputs(
+        self, *args: Any, **kwargs: Any
+    ) -> RuntimeValue | tuple[RuntimeValue, ...]:
+        """Execute with stride-qualified sparse coordinates.
+
+        This inference ABI skips host validation of sparse coordinate stride
+        divisibility. Callers must establish that contract before execution.
+        """
+
+        return self._execute(args, kwargs, trusted_sparse_inputs=True)
+
+    def _execute(
+        self,
+        args: Sequence[Any],
+        kwargs: Mapping[str, Any],
+        *,
+        trusted_sparse_inputs: bool,
+    ) -> RuntimeValue | tuple[RuntimeValue, ...]:
         values = self._bind_inputs(args, kwargs)
+        context = _ArtifactExecutionContext(
+            weights=self.weights,
+            sparse_input_cache=self._sparse_input_cache,
+            trusted_sparse_inputs=trusted_sparse_inputs,
+        )
         for operation in self.plan.ops:
-            result = ARTIFACT_LOWERINGS.lower(self, operation, values)
+            result = ARTIFACT_LOWERINGS.lower(context, operation, values)
             _store_results(operation, values, result)
         returns = tuple(values[name] for name in self.plan.returns)
         return returns[0] if len(returns) == 1 else returns
@@ -97,6 +122,15 @@ class LatticeProgram:
             names = ', '.join(sorted(unexpected))
             raise ValueError(f'unexpected artifact inputs: {names}')
         return values
+
+
+@dataclass(frozen=True, slots=True)
+class _ArtifactExecutionContext:
+    weights: Mapping[str, mx.array]
+    sparse_input_cache: dict[
+        tuple[int, int, tuple[int, int, int], bool], SparseTensor
+    ]
+    trusted_sparse_inputs: bool
 
 
 def compile_lattice_artifact(artifact: LatticeArtifact) -> LatticeProgram:
@@ -189,7 +223,7 @@ def weight_from_artifact(
 
 @artifact_lowering(op=sparse_make)
 def sparse_make_from_artifact(
-    program: LatticeProgram,
+    program: _ArtifactExecutionContext,
     coords: mx.array,
     features: mx.array,
     active: mx.array,
@@ -201,26 +235,32 @@ def sparse_make_from_artifact(
         raise ValueError(
             f'unsupported sparse coordinate order: {coord_order}'
         )
-    cache_key = (id(coords), id(active), stride)
-    cached = program._sparse_input_cache.get(cache_key)
+    cache_key = (
+        id(coords),
+        id(active),
+        stride,
+        program.trusted_sparse_inputs,
+    )
+    cached = program.sparse_input_cache.get(cache_key)
     if cached is not None:
         return cached.replace(feats=features)
 
     stride_array = mx.array((1, *stride), dtype=mx.int32)
     physical = coords.astype(mx.int32)
-    remainder = mx.remainder(physical, stride_array)
-    if bool(mx.any(mx.not_equal(remainder, 0)).item()):
-        raise ValueError(
-            'IR v2 sparse coordinates must be exactly divisible by the '
-            f'declared tensor stride {stride}.'
-        )
+    if not program.trusted_sparse_inputs:
+        remainder = mx.remainder(physical, stride_array)
+        if bool(mx.any(mx.not_equal(remainder, 0)).item()):
+            raise ValueError(
+                'IR v2 sparse coordinates must be exactly divisible by the '
+                f'declared tensor stride {stride}.'
+            )
     result = SparseTensor(
         physical // stride_array,
         features,
         stride=stride,
         active_rows=active,
     )
-    program._sparse_input_cache[cache_key] = result
+    program.sparse_input_cache[cache_key] = result
     return result
 
 

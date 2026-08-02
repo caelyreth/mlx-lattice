@@ -633,6 +633,48 @@ def test_artifact_sparse_abi_roundtrips_physical_strided_coordinates() -> (
         program(invalid, mx.ones((1, 3), dtype=mx.float16), active)
 
 
+def test_artifact_trusted_sparse_abi_skips_stride_validation() -> None:
+    raw = _plan_payload(
+        ops=[
+            {
+                'name': 'lattice.sparse.make',
+                'operands': ['arg0', 'arg1', 'arg2'],
+                'results': ['v0'],
+                'attrs': {
+                    'stride': [2, 2, 2],
+                    'coord_order': 'batch_x_y_z',
+                },
+            },
+            {
+                'name': 'lattice.sparse.decompose',
+                'operands': ['v0'],
+                'results': ['v1', 'v2', 'v3'],
+                'attrs': {},
+            },
+        ],
+        returns=['v1', 'v2', 'v3'],
+    )
+    program = LatticeProgram(_runtime_plan(raw), {})
+    coords = mx.array([[0, 3, 4, 6]], dtype=mx.int32)
+    feats = mx.ones((1, 3), dtype=mx.float16)
+    active = mx.array([1], dtype=mx.int32)
+
+    returned = program.call_with_trusted_sparse_inputs(
+        coords, feats, active
+    )
+    assert isinstance(returned, tuple)
+    returned_coords, returned_feats, returned_active = returned
+    assert isinstance(returned_coords, mx.array)
+    assert isinstance(returned_feats, mx.array)
+    assert isinstance(returned_active, mx.array)
+    assert returned_coords.tolist() == [[0, 2, 4, 6]]
+    assert mx.array_equal(returned_feats, feats).item()
+    assert mx.array_equal(returned_active, active).item()
+
+    with pytest.raises(ValueError, match='exactly divisible'):
+        program(coords, feats, active)
+
+
 def test_lattice_artifact_runtime_lowers_linear_bias() -> None:
     x = _input_tensor()
     weight = mx.array(
