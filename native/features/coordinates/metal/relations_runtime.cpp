@@ -405,31 +405,116 @@ void eval_generative_kernel_relation(
 
 #ifdef _METAL_
     backend::allocate_all(outputs);
-
-    auto thread_count = std::max(rows * kernel_count, 1);
-
     auto library = backend::metal::lattice_library(stream);
     auto& encoder = backend::metal::command_encoder(stream);
-    auto kernel = backend::metal::lattice_kernel(
-        stream, "build_generative_kernel_relation_i32", library
-    );
-    auto group = std::min(
-        static_cast<size_t>(thread_count),
-        kernel->maxTotalThreadsPerThreadgroup()
+    if (kernel_count != 8 || stride != Triple{1, 1, 1} ||
+        outputs.size() <= RelationBaseOutputCount) {
+        throw std::runtime_error(
+            "Metal overlapping generative relations require 2x2x2 / "
+            "stride-1 inputs and hash scratch storage."
+        );
+    }
+
+    auto pair_count = rows * kernel_count;
+    auto table_capacity =
+        static_cast<int>(outputs[RelationBaseOutputCount].shape(0));
+    clear_coord_hash(
+        stream,
+        library,
+        encoder,
+        outputs[RelationBaseOutputCount],
+        table_capacity
     );
 
-    encoder.set_compute_pipeline_state(kernel);
+    auto insert = backend::metal::lattice_kernel(
+        stream, "coord_hash_insert_active_rows_i32", library
+    );
+    encoder.set_compute_pipeline_state(insert);
+    encoder.set_input_array(inputs[0], 0);
+    encoder.set_input_array(inputs[2], 1);
+    encoder.set_output_array(outputs[RelationBaseOutputCount], 2);
+    encoder.set_bytes(rows, 3);
+    encoder.set_bytes(table_capacity, 4);
+    dispatch_1d(encoder, insert, static_cast<size_t>(rows));
+
+    auto selected = make_int32_temp(pair_count);
+    auto row_degrees = make_int32_temp(pair_count);
+    auto out_buffers = make_stable_compact_buffers(pair_count);
+    auto edge_buffers = make_stable_compact_buffers(pair_count);
+    encoder.add_temporaries({selected, row_degrees});
+
+    auto plan = backend::metal::lattice_kernel(
+        stream, "plan_overlapping_generative_relation_i32", library
+    );
+    encoder.set_compute_pipeline_state(plan);
     encoder.set_input_array(inputs[0], 0);
     encoder.set_input_array(inputs[1], 1);
     encoder.set_input_array(inputs[2], 2);
-    bind_output_arrays(encoder, outputs, 3, RelationBaseOutputCount);
-    encoder.set_bytes(rows, 9);
-    encoder.set_bytes(kernel_count, 10);
-    bind_triple_bytes(encoder, stride, 11);
-    encoder.dispatch_threads(
-        MTL::Size(static_cast<size_t>(thread_count), 1, 1),
-        MTL::Size(group, 1, 1)
+    encoder.set_input_array(outputs[RelationBaseOutputCount], 3);
+    encoder.set_output_array(selected, 4);
+    encoder.set_output_array(row_degrees, 5);
+    encoder.set_bytes(rows, 6);
+    encoder.set_bytes(kernel_count, 7);
+    encoder.set_bytes(table_capacity, 8);
+    dispatch_1d(encoder, plan, static_cast<size_t>(pair_count));
+
+    encode_relation_compact_offsets(
+        stream,
+        library,
+        encoder,
+        selected,
+        outputs[RelationCounts],
+        out_buffers,
+        pair_count
     );
+
+    encoder.add_temporaries(
+        {edge_buffers.local_offsets, edge_buffers.block_offsets}
+    );
+    auto scan_edges = backend::metal::lattice_kernel(
+        stream, "scan_relation_row_degrees_blocks_i32", library
+    );
+    encoder.set_compute_pipeline_state(scan_edges);
+    encoder.set_input_array(row_degrees, 0);
+    encoder.set_output_array(edge_buffers.local_offsets, 1);
+    encoder.set_output_array(edge_buffers.block_offsets, 2);
+    encoder.set_bytes(pair_count, 3);
+    encoder.dispatch_threadgroups(
+        MTL::Size(static_cast<size_t>(edge_buffers.blocks), 1, 1),
+        MTL::Size(kStableCompactBlockSize, 1, 1)
+    );
+
+    auto prefix_edges = backend::metal::lattice_kernel(
+        stream, "prefix_coord_set_selected_blocks_i32", library
+    );
+    encoder.set_compute_pipeline_state(prefix_edges);
+    encoder.set_output_array(edge_buffers.block_offsets, 0);
+    encoder.set_output_array(outputs[RelationCounts], 1);
+    encoder.set_bytes(edge_buffers.blocks, 2);
+    dispatch_single(encoder);
+
+    auto fill = backend::metal::lattice_kernel(
+        stream, "fill_overlapping_generative_relation_i32", library
+    );
+    encoder.set_compute_pipeline_state(fill);
+    encoder.set_input_array(inputs[0], 0);
+    encoder.set_input_array(inputs[1], 1);
+    encoder.set_input_array(selected, 2);
+    encoder.set_input_array(out_buffers.local_offsets, 3);
+    encoder.set_input_array(out_buffers.block_offsets, 4);
+    encoder.set_input_array(edge_buffers.local_offsets, 5);
+    encoder.set_input_array(edge_buffers.block_offsets, 6);
+    encoder.set_input_array(outputs[RelationBaseOutputCount], 7);
+    encoder.set_input_array(outputs[RelationCounts], 8);
+    encoder.set_output_array(outputs[RelationInRows], 9);
+    encoder.set_output_array(outputs[RelationOutRows], 10);
+    encoder.set_output_array(outputs[RelationKernelIds], 11);
+    encoder.set_output_array(outputs[RelationRowOffsets], 12);
+    encoder.set_output_array(outputs[RelationOutCoords], 13);
+    encoder.set_bytes(rows, 14);
+    encoder.set_bytes(kernel_count, 15);
+    encoder.set_bytes(table_capacity, 16);
+    dispatch_1d(encoder, fill, static_cast<size_t>(pair_count));
 #else
     (void)rows;
     (void)kernel_count;

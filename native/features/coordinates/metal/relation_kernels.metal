@@ -6,52 +6,152 @@ using namespace metal;
 
 // MARK: - generative relations
 
-[[kernel]] void build_generative_kernel_relation_i32(
+inline void generated_coord_i32(
+    device const int* coords,
+    device const int* offsets,
+    int in_row,
+    int kernel_id,
+    thread int* out
+) {
+    int in_base = in_row * 4;
+    int offset_base = kernel_id * 3;
+    out[0] = coords[in_base];
+    out[1] = coords[in_base + 1] + offsets[offset_base];
+    out[2] = coords[in_base + 2] + offsets[offset_base + 1];
+    out[3] = coords[in_base + 3] + offsets[offset_base + 2];
+}
+
+[[kernel]] void plan_overlapping_generative_relation_i32(
     device const int* coords [[buffer(0)]],
     device const int* offsets [[buffer(1)]],
     device const int* active_rows [[buffer(2)]],
-    device int* in_rows [[buffer(3)]],
-    device int* out_rows [[buffer(4)]],
-    device int* kernel_ids [[buffer(5)]],
-    device int* row_offsets [[buffer(6)]],
-    device int* out_coords [[buffer(7)]],
-    device int* counts [[buffer(8)]],
-    constant const int& rows [[buffer(9)]],
-    constant const int& kernel_count [[buffer(10)]],
-    constant const int& stride_x [[buffer(11)]],
-    constant const int& stride_y [[buffer(12)]],
-    constant const int& stride_z [[buffer(13)]],
-    uint elem [[thread_position_in_grid]]
+    device const int* table_rows [[buffer(3)]],
+    device int* selected [[buffer(4)]],
+    device int* row_degrees [[buffer(5)]],
+    constant const int& rows [[buffer(6)]],
+    constant const int& kernel_count [[buffer(7)]],
+    constant const int& table_capacity [[buffer(8)]],
+    uint pair [[thread_position_in_grid]]
 ) {
     int logical_rows = min(active_rows[0], rows);
-    uint total = uint(logical_rows * kernel_count);
-    if (elem == 0) {
-        counts[0] = int(total);
-        counts[1] = int(total);
-        row_offsets[total] = int(total);
+    int pair_count = logical_rows * kernel_count;
+    if (pair >= uint(rows * kernel_count)) {
+        return;
     }
-    if (elem >= total) {
+    if (pair >= uint(pair_count)) {
+        selected[pair] = 0;
+        row_degrees[pair] = 0;
         return;
     }
 
-    int out_row = int(elem);
-    int in_row = int(elem / uint(kernel_count));
-    int kernel_index = int(elem - uint(in_row * kernel_count));
-    int in_base = in_row * 4;
-    int out_base = out_row * 4;
-    int offset_base = kernel_index * 3;
+    int in_row = int(pair) / kernel_count;
+    int kernel_id = int(pair) - in_row * kernel_count;
+    int candidate[4];
+    generated_coord_i32(coords, offsets, in_row, kernel_id, candidate);
 
-    in_rows[out_row] = in_row;
-    out_rows[out_row] = out_row;
-    kernel_ids[out_row] = kernel_index;
-    row_offsets[out_row] = out_row;
-    out_coords[out_base] = coords[in_base];
-    out_coords[out_base + 1] =
-        coords[in_base + 1] * stride_x + offsets[offset_base];
-    out_coords[out_base + 2] =
-        coords[in_base + 2] * stride_y + offsets[offset_base + 1];
-    out_coords[out_base + 3] =
-        coords[in_base + 3] * stride_z + offsets[offset_base + 2];
+    int representative = int(pair);
+    int degree = 0;
+    for (int contributor_kernel = 0; contributor_kernel < kernel_count;
+         ++contributor_kernel) {
+        int offset_base = contributor_kernel * 3;
+        int source[4] = {
+            candidate[0],
+            candidate[1] - offsets[offset_base],
+            candidate[2] - offsets[offset_base + 1],
+            candidate[3] - offsets[offset_base + 2],
+        };
+        int contributor =
+            lookup_coord_row_hash(coords, table_rows, table_capacity, source);
+        if (contributor < 0 || contributor >= logical_rows) {
+            continue;
+        }
+        int emission = contributor * kernel_count + contributor_kernel;
+        representative = min(representative, emission);
+        ++degree;
+    }
+
+    bool is_representative = int(pair) == representative;
+    selected[pair] = is_representative ? 1 : 0;
+    row_degrees[pair] = is_representative ? degree : 0;
+}
+
+[[kernel]] void fill_overlapping_generative_relation_i32(
+    device const int* coords [[buffer(0)]],
+    device const int* offsets [[buffer(1)]],
+    device const int* selected [[buffer(2)]],
+    device const int* out_local_offsets [[buffer(3)]],
+    device const int* out_block_offsets [[buffer(4)]],
+    device const int* edge_local_offsets [[buffer(5)]],
+    device const int* edge_block_offsets [[buffer(6)]],
+    device const int* table_rows [[buffer(7)]],
+    device const int* counts [[buffer(8)]],
+    device int* in_rows [[buffer(9)]],
+    device int* out_rows [[buffer(10)]],
+    device int* kernel_ids [[buffer(11)]],
+    device int* row_offsets [[buffer(12)]],
+    device int* out_coords [[buffer(13)]],
+    constant const int& rows [[buffer(14)]],
+    constant const int& kernel_count [[buffer(15)]],
+    constant const int& table_capacity [[buffer(16)]],
+    uint pair [[thread_position_in_grid]]
+) {
+    int pair_capacity = rows * kernel_count;
+    if (pair == 0) {
+        row_offsets[counts[1]] = counts[0];
+    }
+    if (pair >= uint(pair_capacity) || selected[pair] == 0) {
+        return;
+    }
+
+    int in_row = int(pair) / kernel_count;
+    int kernel_id = int(pair) - in_row * kernel_count;
+    int candidate[4];
+    generated_coord_i32(coords, offsets, in_row, kernel_id, candidate);
+
+    int out_row = out_block_offsets[int(pair) / 256] + out_local_offsets[pair];
+    int edge_start =
+        edge_block_offsets[int(pair) / 256] + edge_local_offsets[pair];
+    write_coord(out_coords, out_row, candidate);
+    row_offsets[out_row] = edge_start;
+
+    // The specialized shape has at most eight contributors. Sorting their
+    // canonical emission indices reproduces the CPU builder's stable grouping
+    // and therefore its accumulation order.
+    int emissions[8];
+    int degree = 0;
+    for (int contributor_kernel = 0; contributor_kernel < kernel_count;
+         ++contributor_kernel) {
+        int offset_base = contributor_kernel * 3;
+        int source[4] = {
+            candidate[0],
+            candidate[1] - offsets[offset_base],
+            candidate[2] - offsets[offset_base + 1],
+            candidate[3] - offsets[offset_base + 2],
+        };
+        int contributor =
+            lookup_coord_row_hash(coords, table_rows, table_capacity, source);
+        if (contributor < 0) {
+            continue;
+        }
+        int emission = contributor * kernel_count + contributor_kernel;
+        int insert_at = degree;
+        while (insert_at > 0 && emissions[insert_at - 1] > emission) {
+            emissions[insert_at] = emissions[insert_at - 1];
+            --insert_at;
+        }
+        emissions[insert_at] = emission;
+        ++degree;
+    }
+
+    for (int index = 0; index < degree; ++index) {
+        int emission = emissions[index];
+        int contributor = emission / kernel_count;
+        int contributor_kernel = emission - contributor * kernel_count;
+        int edge = edge_start + index;
+        in_rows[edge] = contributor;
+        out_rows[edge] = out_row;
+        kernel_ids[edge] = contributor_kernel;
+    }
 }
 
 // MARK: - generic relations

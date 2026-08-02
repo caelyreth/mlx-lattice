@@ -607,17 +607,18 @@ NativeKernelRelation make_generative_relation(
     auto rows = coords.shape(0);
     auto kernel_count = int(offsets.size());
     auto pair_count = rows * kernel_count;
-    // The generative transpose builder must collapse coincident generated
-    // coordinates (e.g. the Level-8 generator's 2x2x2 / stride-1 upsample,
-    // where all 8 taps overlap into one merged support). Only the CPU builder
-    // (write_generative_relation) performs this hash merge; the Metal builder
-    // emits one row per (input, tap) with no dedup. Build this relation on the
-    // CPU regardless of the default device so the merged support is exact. The
-    // relation is cached per coordinate map, so this runs once per frame and
-    // its small integer index outputs are copied to the GPU on first use.
-    auto device = mx::Device::cpu;
+    // The overlap-aware Metal builder specializes the Level-8 generator's
+    // dominant shape. Other shapes retain the generic CPU hash builder.
+    auto requested_device = coord_device();
+    auto use_overlap_metal = is_gpu_device(requested_device) &&
+                             kernel_size == Triple{2, 2, 2} &&
+                             stride == Triple{1, 1, 1};
+    auto device = use_overlap_metal ? requested_device : mx::Device::cpu;
+    auto scratch_rows = use_overlap_metal ? coord_hash_capacity(rows) : 0;
     auto outputs = make_relation_outputs(
-        relation_output_spec(pair_count, pair_count, coords.dtype()),
+        relation_output_spec(
+            pair_count, pair_count, coords.dtype(), scratch_rows
+        ),
         std::make_shared<GenerativeKernelRelation>(
             coord_stream(device), rows, kernel_count, stride
         ),

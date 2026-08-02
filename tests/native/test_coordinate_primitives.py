@@ -423,6 +423,71 @@ def test_strided_and_transposed_relations_define_output_policy() -> None:
     )
 
 
+def test_overlapping_generative_relation_matches_cpu_order(
+    selected_backend,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('Metal parity requires the Metal backend')
+
+    coords = mx.array(
+        [
+            [0, 0, 0, 0],
+            [0, 0, 0, 1],
+            [0, 0, 1, 0],
+            [0, 1, 0, 0],
+            [0, 1, 1, 1],
+            [0, 2, 1, 1],
+            [1, 0, 0, 0],
+            [1, 1, 0, 0],
+        ],
+        dtype=mx.int32,
+    )
+    previous_device = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        expected = build_generative_relation(
+            coords, kernel_size=2, stride=1
+        )
+        mx.eval(
+            expected.edges.in_rows,
+            expected.edges.out_rows,
+            expected.edges.kernel_ids,
+            expected.row_offsets,
+            expected.out_coords,
+            expected.counts,
+        )
+
+        mx.set_default_device(mx.gpu)
+        actual = build_generative_relation(coords, kernel_size=2, stride=1)
+        mx.eval(
+            actual.edges.in_rows,
+            actual.edges.out_rows,
+            actual.edges.kernel_ids,
+            actual.row_offsets,
+            actual.out_coords,
+            actual.counts,
+        )
+    finally:
+        mx.set_default_device(previous_device)
+
+    assert actual.counts.tolist() == expected.counts.tolist()
+    assert _active_coords(actual.out_coords, actual.out_count) == (
+        _active_coords(expected.out_coords, expected.out_count)
+    )
+    assert _active_rows(actual.edges.in_rows, actual.edge_count) == (
+        _active_rows(expected.edges.in_rows, expected.edge_count)
+    )
+    assert _active_rows(actual.edges.out_rows, actual.edge_count) == (
+        _active_rows(expected.edges.out_rows, expected.edge_count)
+    )
+    assert _active_rows(actual.edges.kernel_ids, actual.edge_count) == (
+        _active_rows(expected.edges.kernel_ids, expected.edge_count)
+    )
+    assert _active_row_offsets(actual.row_offsets, actual.out_count) == (
+        _active_row_offsets(expected.row_offsets, expected.out_count)
+    )
+
+
 def test_knn_and_radius_relations_define_neighbor_query_contract() -> None:
     source = mx.array(
         [
