@@ -10,6 +10,25 @@ using namespace nb::literals;
 
 void register_convolution(nb::module_& module) {
     module.def(
+        "sparse_conv_normalization_denominator",
+        [](nb::handle weights, nb::handle row_masks, nb::handle reorder_rows) {
+            return sparse_conv_normalization_denominator(
+                array_arg(weights, "weights"),
+                array_arg(row_masks, "row_masks"),
+                array_arg(reorder_rows, "reorder_rows")
+            );
+        },
+        "weights"_a,
+        "row_masks"_a,
+        "reorder_rows"_a,
+        nb::sig(
+            "def sparse_conv_normalization_denominator(weights: "
+            "mlx.core.array, row_masks: mlx.core.array, reorder_rows: "
+            "mlx.core.array) -> mlx.core.array"
+        ),
+        "Evaluate FP16 sparse normalization from cached neighborhood masks."
+    );
+    module.def(
         "precise_feature_projection",
         [](nb::handle feats, nb::handle weights) {
             return precise_feature_projection(

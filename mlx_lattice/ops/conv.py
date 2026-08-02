@@ -22,6 +22,7 @@ from mlx_lattice.ops._quantized import quantized_matmul
 from mlx_lattice.ops._relation_exec import (
     sparse_conv_features_from_implicit_gemm_view,
     sparse_conv_features_from_relation,
+    sparse_conv_normalization_denominator_from_relation,
     sparse_quantized_conv_features_from_relation,
 )
 
@@ -798,16 +799,24 @@ def _normalized_relation_conv(
         reuse_input_coords=reuse_input_coords,
     )
     unit = x.replace(feats=mx.ones_like(x.feats))
-    denominator = _relation_conv(
-        unit,
-        _squared_weight(weight),
-        None,
-        spec,
-        map_kind=map_kind,
-        output_stride=output_stride,
-        reuse_input_coords=reuse_input_coords,
+    squared_weight = _squared_weight(weight)
+    relation = _kernel_relation(x, spec, map_kind)
+    denominator_feats = sparse_conv_normalization_denominator_from_relation(
+        unit.feats,
+        squared_weight,
+        relation,
     )
-    normalized = numerator.feats / mx.sqrt(denominator.feats + eps)
+    if denominator_feats is None:
+        denominator_feats = _relation_conv(
+            unit,
+            squared_weight,
+            None,
+            spec,
+            map_kind=map_kind,
+            output_stride=output_stride,
+            reuse_input_coords=reuse_input_coords,
+        ).feats
+    normalized = numerator.feats / mx.sqrt(denominator_feats + eps)
     return numerator.replace(feats=_with_bias(normalized, bias))
 
 
