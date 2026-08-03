@@ -633,6 +633,42 @@ def test_artifact_sparse_abi_roundtrips_physical_strided_coordinates() -> (
         program(invalid, mx.ones((1, 3), dtype=mx.float16), active)
 
 
+def test_artifact_unit_stride_sparse_abi_reuses_coordinates() -> None:
+    raw = _plan_payload(
+        ops=[
+            {
+                'name': 'lattice.sparse.make',
+                'operands': ['arg0', 'arg1', 'arg2'],
+                'results': ['v0'],
+                'attrs': {
+                    'stride': [1, 1, 1],
+                    'coord_order': 'batch_x_y_z',
+                },
+            },
+            {
+                'name': 'lattice.sparse.decompose',
+                'operands': ['v0'],
+                'results': ['v1', 'v2', 'v3'],
+                'attrs': {},
+            },
+        ],
+        returns=['v1', 'v2', 'v3'],
+    )
+    program = LatticeProgram(_runtime_plan(raw), {})
+    coords = mx.array([[0, 1, 2, 3], [0, 4, 5, 6]], dtype=mx.int32)
+    feats = mx.ones((2, 3), dtype=mx.float16)
+    active = mx.array([2], dtype=mx.int32)
+
+    returned = program.call_with_trusted_sparse_inputs(
+        coords, feats, active
+    )
+    assert isinstance(returned, tuple)
+    returned_coords, returned_feats, returned_active = returned
+    assert returned_coords is coords
+    assert returned_feats is feats
+    assert returned_active is active
+
+
 def test_artifact_trusted_sparse_abi_skips_stride_validation() -> None:
     raw = _plan_payload(
         ops=[

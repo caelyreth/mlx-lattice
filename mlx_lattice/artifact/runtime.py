@@ -245,17 +245,24 @@ def sparse_make_from_artifact(
     if cached is not None:
         return cached.replace(feats=features)
 
-    stride_array = mx.array((1, *stride), dtype=mx.int32)
-    physical = coords.astype(mx.int32)
+    physical = (
+        coords if coords.dtype == mx.int32 else coords.astype(mx.int32)
+    )
     if not program.trusted_sparse_inputs:
+        stride_array = mx.array((1, *stride), dtype=mx.int32)
         remainder = mx.remainder(physical, stride_array)
         if bool(mx.any(mx.not_equal(remainder, 0)).item()):
             raise ValueError(
                 'IR v2 sparse coordinates must be exactly divisible by the '
                 f'declared tensor stride {stride}.'
             )
+    logical = (
+        physical
+        if stride == (1, 1, 1)
+        else physical // mx.array((1, *stride), dtype=mx.int32)
+    )
     result = SparseTensor(
-        physical // stride_array,
+        logical,
         features,
         stride=stride,
         active_rows=active,
@@ -268,6 +275,8 @@ def sparse_make_from_artifact(
 def sparse_decompose_from_artifact(
     input: SparseTensor,
 ) -> tuple[mx.array, mx.array, mx.array]:
+    if input.stride == (1, 1, 1) and input.coords.dtype == mx.int32:
+        return input.coords, input.feats, input.active_rows
     stride_array = mx.array((1, *input.stride), dtype=mx.int32)
     return (
         input.coords.astype(mx.int32) * stride_array,
