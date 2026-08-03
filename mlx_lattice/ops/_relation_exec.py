@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import weakref
-from typing import cast
 
 import mlx.core as mx
 
@@ -15,10 +14,6 @@ _PACKED_WEIGHT_CACHE: dict[
         weakref.ReferenceType[mx.array], tuple[int, ...], mx.Dtype, mx.array
     ],
 ] = {}
-
-# Below this size, shard-local denominator reuse does not offset its dispatch
-# and repeated run-boundary work on current Apple neural-accelerator devices.
-_NORMALIZATION_MASK_MIN_ROWS = 1 << 16
 
 
 def sparse_quantized_conv_features_from_relation(
@@ -164,87 +159,6 @@ def sparse_conv_features_sorted_from_relation(
         relation.n_kernels,
         store_sorted=store_sorted,
     )
-
-
-def sparse_conv_normalization_denominator_from_relation(
-    unit_feats: mx.array,
-    squared_weight: mx.array,
-    relation: KernelRelation,
-) -> mx.array | None:
-    """Use cached row masks for generic FP16 normalization denominators."""
-    if relation.contract.kind != 'submanifold':
-        return None
-    if unit_feats.dtype != mx.float16 or squared_weight.dtype != mx.float16:
-        return None
-    if (
-        relation.n_kernels != 27
-        or unit_feats.ndim != 2
-        or int(unit_feats.shape[0]) < _NORMALIZATION_MASK_MIN_ROWS
-    ):
-        return None
-
-    mapped_weight = mapped_conv_weight(squared_weight)
-    if (
-        mapped_weight.ndim != 3
-        or int(mapped_weight.shape[0]) != 27
-        or int(mapped_weight.shape[1]) % 4 != 0
-        or int(mapped_weight.shape[1]) != int(unit_feats.shape[1])
-    ):
-        return None
-    # Square C32/C64 convolutions use a different TensorOps accumulation
-    # contract. Keep their denominator on the same kernel as the numerator.
-    if _can_use_sorted_implicit_gemm(unit_feats, squared_weight, relation):
-        return None
-
-    implicit_view = relation.require_implicit_gemm()
-    if implicit_view.row_masks.shape[1] != 1:
-        return None
-    sorted_view = relation.require_sorted_implicit_gemm()
-    row_masks = implicit_view.row_masks[:, 0]
-
-    @mx.custom_function
-    def masked_denominator(
-        feats_arg: mx.array,
-        weight_arg: mx.array,
-    ) -> mx.array:
-        del feats_arg
-        return ext.sparse_conv_normalization_denominator(
-            mapped_conv_weight(weight_arg),
-            row_masks,
-            sorted_view.reorder_rows,
-        )
-
-    @masked_denominator.vjp
-    def denominator_vjp(primals, cotangent, output):
-        del output
-
-        def full_denominator(feats_arg, weight_arg):
-            return sparse_conv_features_from_relation(
-                feats_arg, weight_arg, relation
-            )
-
-        _, gradients = mx.vjp(
-            full_denominator,
-            list(primals),
-            [cotangent],
-        )
-        return tuple(gradients)
-
-    @masked_denominator.jvp
-    def denominator_jvp(primals, tangents):
-        def full_denominator(feats_arg, weight_arg):
-            return sparse_conv_features_from_relation(
-                feats_arg, weight_arg, relation
-            )
-
-        _, tangent = mx.jvp(
-            full_denominator,
-            list(primals),
-            list(tangents),
-        )
-        return tangent[0]
-
-    return cast(mx.array, masked_denominator(unit_feats, squared_weight))
 
 
 def sparse_conv_features_sorted_direct_reference_from_relation(
