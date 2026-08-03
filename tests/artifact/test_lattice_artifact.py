@@ -593,6 +593,44 @@ def test_lattice_artifact_runtime_lowers_conv_bias() -> None:
     assert bool(mx.allclose(actual.feats, expected.feats))
 
 
+def test_artifact_program_resolves_constant_weights_once() -> None:
+    class CountingWeights(dict[str, mx.array]):
+        reads = 0
+
+        def __getitem__(self, key: str) -> mx.array:
+            self.reads += 1
+            return super().__getitem__(key)
+
+    weight = mx.ones((2, 1, 1, 1, 3), dtype=mx.float16)
+    bias = mx.zeros((2,), dtype=mx.float16)
+    weights = CountingWeights({'stem.weight': weight, 'stem.bias': bias})
+    program = LatticeProgram(
+        _runtime_plan(
+            _dense_weight_plan(
+                op_name='lattice.conv3d',
+                weight_key='stem.weight',
+                weight_layout='conv3d_o_xyz_i',
+                bias_key='stem.bias',
+                result_name='v3',
+                attrs={
+                    'kernel_size': [1, 1, 1],
+                    'stride': [1, 1, 1],
+                    'padding': [0, 0, 0],
+                    'dilation': [1, 1, 1],
+                },
+            )
+        ),
+        weights,
+    )
+    assert weights.reads == 2
+
+    x = _input_tensor()
+    program(x)
+    program(x)
+
+    assert weights.reads == 2
+
+
 def test_artifact_sparse_abi_roundtrips_physical_strided_coordinates() -> (
     None
 ):

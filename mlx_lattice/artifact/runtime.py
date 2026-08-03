@@ -40,6 +40,31 @@ class LatticeProgram:
     _sparse_input_cache: dict[
         tuple[int, int, tuple[int, int, int], bool], SparseTensor
     ] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _constant_values: dict[str, RuntimeValue] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _runtime_ops: tuple[PlanOperation, ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        constant_values: dict[str, RuntimeValue] = {}
+        runtime_ops: list[PlanOperation] = []
+        context = _ArtifactExecutionContext(
+            weights=self.weights,
+            sparse_input_cache=self._sparse_input_cache,
+            trusted_sparse_inputs=False,
+        )
+        for operation in self.plan.ops:
+            if operation.name != 'lattice.weight':
+                runtime_ops.append(operation)
+                continue
+            result = ARTIFACT_LOWERINGS.lower(
+                context, operation, constant_values
+            )
+            _store_results(operation, constant_values, result)
+        object.__setattr__(self, '_constant_values', constant_values)
+        object.__setattr__(self, '_runtime_ops', tuple(runtime_ops))
 
     @classmethod
     def from_artifact(cls, artifact: LatticeArtifact) -> LatticeProgram:
@@ -80,12 +105,13 @@ class LatticeProgram:
         trusted_sparse_inputs: bool,
     ) -> RuntimeValue | tuple[RuntimeValue, ...]:
         values = self._bind_inputs(args, kwargs)
+        values.update(self._constant_values)
         context = _ArtifactExecutionContext(
             weights=self.weights,
             sparse_input_cache=self._sparse_input_cache,
             trusted_sparse_inputs=trusted_sparse_inputs,
         )
-        for operation in self.plan.ops:
+        for operation in self._runtime_ops:
             result = ARTIFACT_LOWERINGS.lower(context, operation, values)
             _store_results(operation, values, result)
         returns = tuple(values[name] for name in self.plan.returns)
