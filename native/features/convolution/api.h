@@ -15,6 +15,13 @@ namespace mlx_lattice {
 mx::array
 precise_feature_projection(const mx::array& feats, const mx::array& weights);
 
+mx::array sparse_conv_normalization_denominator(
+    const mx::array& weights,
+    const mx::array& kernel_ids,
+    const mx::array& counts,
+    const mx::array& row_offsets
+);
+
 mx::array sparse_quantized_conv_features(
     const mx::array& feats,
     const mx::array& weights,

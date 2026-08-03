@@ -10,6 +10,30 @@ using namespace nb::literals;
 
 void register_convolution(nb::module_& module) {
     module.def(
+        "sparse_conv_normalization_denominator",
+        [](nb::handle weights,
+           nb::handle kernel_ids,
+           nb::handle counts,
+           nb::handle row_offsets) {
+            return sparse_conv_normalization_denominator(
+                array_arg(weights, "weights"),
+                array_arg(kernel_ids, "kernel_ids"),
+                array_arg(counts, "counts"),
+                array_arg(row_offsets, "row_offsets")
+            );
+        },
+        "weights"_a,
+        "kernel_ids"_a,
+        "counts"_a,
+        "row_offsets"_a,
+        nb::sig(
+            "def sparse_conv_normalization_denominator(weights: "
+            "mlx.core.array, kernel_ids: mlx.core.array, counts: "
+            "mlx.core.array, row_offsets: mlx.core.array) -> mlx.core.array"
+        ),
+        "Evaluate FP16 normalization in canonical output-CSR order."
+    );
+    module.def(
         "precise_feature_projection",
         [](nb::handle feats, nb::handle weights) {
             return precise_feature_projection(

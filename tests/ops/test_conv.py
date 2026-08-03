@@ -8,6 +8,7 @@ from lattice_contract import submanifold_conv3d_f32_to_f64
 from mlx_lattice import SparseTensor
 from mlx_lattice.core import dequantize_weight, quantize_weight
 from mlx_lattice.ops import (
+    _relation_exec,
     conv3d,
     conv_transpose3d,
     generative_conv_transpose3d,
@@ -17,7 +18,9 @@ from mlx_lattice.ops import (
     subm_conv3d,
 )
 from mlx_lattice.ops._relation_exec import (
+    sparse_conv_features_from_relation,
     sparse_conv_features_sorted_direct_reference_from_relation,
+    sparse_conv_normalization_denominator_from_relation,
 )
 from tests.support import (
     active_coords,
@@ -86,6 +89,85 @@ def test_normalized_pointwise_convolution_bypasses_weight_norm() -> None:
     out = normalized_subm_conv3d(x, weight, kernel_size=1)
 
     assert out.feats.tolist() == [[23.0]]
+
+
+@pytest.mark.parametrize(
+    ('in_channels', 'out_channels'),
+    ((64, 16), (16, 32), (16, 16), (64, 14)),
+)
+def test_csr_normalization_denominator_is_exact(
+    selected_backend,
+    monkeypatch,
+    in_channels: int,
+    out_channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('CSR normalization denominator is Metal-only')
+    monkeypatch.setattr(_relation_exec, '_NORMALIZATION_CSR_MIN_ROWS', 0)
+    active_coords = [
+        [0, x_index, y_index, 0]
+        for x_index in range(9)
+        for y_index in range(7)
+        if (x_index + 2 * y_index) % 5 != 0
+    ]
+    coords = mx.array(
+        [*active_coords, [0, 99, 99, 99], [0, 98, 98, 98]],
+        dtype=mx.int32,
+    )
+    feats = mx.ones((coords.shape[0], in_channels), dtype=mx.float16)
+    weight = mx.array(
+        [
+            ((index * 17) % 101 - 50) / 127
+            for index in range(out_channels * 27 * in_channels)
+        ],
+        dtype=mx.float16,
+    ).reshape((out_channels, 3, 3, 3, in_channels))
+    x = SparseTensor(
+        coords,
+        feats,
+        active_rows=mx.array([len(active_coords)], dtype=mx.int32),
+    )
+    relation = x.coord_manager.submanifold_kernel_relation(
+        x.coord_key, kernel_size=3
+    )
+    squared_weight = mx.square(weight)
+    expected = sparse_conv_features_from_relation(
+        feats, squared_weight, relation
+    )
+    actual = sparse_conv_normalization_denominator_from_relation(
+        feats, squared_weight, relation
+    )
+    assert actual is not None
+    mx.eval(expected, actual)
+
+    assert mx.array_equal(actual, expected).item()
+
+
+@pytest.mark.parametrize('channels', (32, 64))
+def test_csr_normalization_keeps_square_tensorops_route(
+    selected_backend,
+    monkeypatch,
+    channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    monkeypatch.setattr(_relation_exec, '_NORMALIZATION_CSR_MIN_ROWS', 0)
+    coords = mx.array(
+        [[0, index, 0, 0] for index in range(16)], dtype=mx.int32
+    )
+    feats = mx.ones((16, channels), dtype=mx.float16)
+    weight = mx.ones((channels, 3, 3, 3, channels), dtype=mx.float16)
+    x = SparseTensor(coords, feats)
+    relation = x.coord_manager.submanifold_kernel_relation(
+        x.coord_key, kernel_size=3
+    )
+
+    assert (
+        sparse_conv_normalization_denominator_from_relation(
+            feats, weight, relation
+        )
+        is None
+    )
 
 
 def test_normalized_generative_transpose_reuses_generated_support() -> None:
