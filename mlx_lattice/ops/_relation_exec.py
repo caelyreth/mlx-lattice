@@ -16,6 +16,13 @@ _PACKED_WEIGHT_CACHE: dict[
     ],
 ] = {}
 
+_PADDED_COUT16_WEIGHT_CACHE: dict[
+    int,
+    tuple[
+        weakref.ReferenceType[mx.array], tuple[int, ...], mx.Dtype, mx.array
+    ],
+] = {}
+
 # Small relations do not amortize a specialized denominator dispatch.
 _NORMALIZATION_CSR_MIN_ROWS = 1 << 16
 
@@ -100,6 +107,10 @@ def sparse_conv_features_from_relation(
         raise ValueError(
             'kernel relation is missing static shape metadata.'
         )
+    if _can_pad_cout14_to_cout16(feats, weight, relation):
+        return sparse_conv_features_from_relation(
+            feats, _pad_cout14_weight_to_cout16(weight), relation
+        )[:, :14]
     if _can_use_sorted_implicit_gemm(feats, weight, relation):
         return sparse_conv_features_sorted_from_relation(
             feats, weight, relation
@@ -123,6 +134,76 @@ def sparse_conv_features_from_relation(
         relation.n_out_capacity,
         relation.n_kernels,
     )
+
+
+def _can_pad_cout14_to_cout16(
+    feats: mx.array,
+    weight: mx.array,
+    relation: KernelRelation,
+) -> bool:
+    """Use the C16 dense kernel for large C64-to-C14 output heads."""
+    if (
+        relation.contract.kind != 'submanifold'
+        or relation.n_kernels != 27
+        or relation.n_out_capacity is None
+        or relation.n_out_capacity < 4096
+        or feats.dtype != mx.float16
+        or feats.ndim != 2
+        or int(feats.shape[1]) != 64
+        or weight.dtype != mx.float16
+    ):
+        return False
+    if weight.ndim == 3:
+        return tuple(int(dim) for dim in weight.shape) == (27, 64, 14)
+    return weight.ndim == 5 and tuple(int(dim) for dim in weight.shape) == (
+        14,
+        3,
+        3,
+        3,
+        64,
+    )
+
+
+def _pad_cout14_weight_to_cout16(weight: mx.array) -> mx.array:
+    cache_key = id(weight)
+    shape = tuple(int(dim) for dim in weight.shape)
+    cached = _PADDED_COUT16_WEIGHT_CACHE.get(cache_key)
+    if cached is not None:
+        cached_ref, cached_shape, cached_dtype, cached_weight = cached
+        if (
+            cached_ref() is weight
+            and cached_shape == shape
+            and cached_dtype == weight.dtype
+        ):
+            return cached_weight
+
+    pad_width = (
+        [(0, 0), (0, 0), (0, 2)]
+        if weight.ndim == 3
+        else [
+            (0, 2),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ]
+    )
+    padded = mx.pad(weight, pad_width)
+
+    def clear_cached_weight(
+        ref: weakref.ReferenceType[mx.array], key: int = cache_key
+    ) -> None:
+        cached_entry = _PADDED_COUT16_WEIGHT_CACHE.get(key)
+        if cached_entry is not None and cached_entry[0] is ref:
+            _PADDED_COUT16_WEIGHT_CACHE.pop(key, None)
+
+    _PADDED_COUT16_WEIGHT_CACHE[cache_key] = (
+        weakref.ref(weight, clear_cached_weight),
+        shape,
+        weight.dtype,
+        padded,
+    )
+    return padded
 
 
 def sparse_conv_features_sorted_from_relation(

@@ -53,20 +53,26 @@ void encode(
 
     auto library = lattice_library(stream);
     auto& encoder = command_encoder(stream);
+    auto use_small_c32 = shape.in_channels == 32 && shape.out_capacity < 4096;
     auto kernel = lattice_kernel(
         stream,
-        shape.in_channels == 32
+        use_small_c32
             ? "row_stationary_tensor_coop_devicew_rowfill4x2_kvmap_f16acc_"
-              "sorted_c32_m64"
-            : "row_stationary_tensor_coop_devicew_full64_kvmap_f16acc_sorted_"
-              "c64_m64",
+              "sorted_c32_m32"
+        : shape.in_channels == 32
+            ? "row_stationary_tensor_coop_devicew_rowfill4x2_kvmap_"
+              "f16acc_sorted_c32_m64"
+            : "row_stationary_tensor_coop_devicew_full64_kvmap_"
+              "f16acc_sorted_c64_m64",
         library
     );
     encoder.set_compute_pipeline_state(kernel);
     bind_input_arrays(encoder, inputs, {0, 1, 3, 4, 5});
     encoder.set_output_array(out, 5);
     set_bytes_range(encoder, 6, shape.out_capacity, shape.store_sorted);
-    auto groups = static_cast<size_t>((shape.out_capacity + 63) / 64);
+    auto tile_rows = use_small_c32 ? 32 : 64;
+    auto groups =
+        static_cast<size_t>((shape.out_capacity + tile_rows - 1) / tile_rows);
     encoder.dispatch_threadgroups(
         MTL::Size(groups, 1, 1), MTL::Size(128, 1, 1)
     );

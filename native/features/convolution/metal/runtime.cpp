@@ -96,7 +96,7 @@ bool is_dense_5d_square_c_shape(SparseConvShape shape) {
            shape.in_channels == shape.out_channels &&
            (shape.in_channels == 16 || shape.in_channels == 32 ||
             shape.in_channels == 64) &&
-           shape.n_kernels >= 16;
+           shape.n_kernels >= 8;
 }
 
 bool supports_dense_input_grad_shape(SparseConvShape shape) {
