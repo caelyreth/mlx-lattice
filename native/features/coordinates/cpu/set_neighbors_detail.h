@@ -44,13 +44,14 @@ intersection_values(const mx::array& lhs, const mx::array& rhs) {
 
 std::vector<int32_t>
 lookup_values(const mx::array& coords, const mx::array& queries) {
-    auto rows = first_row_map(read_coords(coords));
+    auto source_values = read_coords(coords);
+    auto rows = first_row_map(source_values);
     auto query_values = read_coords(queries);
     std::vector<int32_t> out;
     out.reserve(query_values.size());
     for (auto coord : query_values) {
         auto match = rows.find(coord);
-        out.push_back(match == rows.end() ? -1 : match->second);
+        out.push_back(match.has_value() ? *match : -1);
     }
     return out;
 }
@@ -80,7 +81,7 @@ alignment_values(SparseJoinOp join, SparseAlignmentInputs inputs) {
             auto match = lhs_rows.find(rhs_values[rhs_row]);
             out.push_back({
                 rhs_values[rhs_row],
-                match == lhs_rows.end() ? -1 : match->second,
+                match.has_value() ? *match : -1,
                 static_cast<int32_t>(rhs_row),
             });
         }
@@ -89,13 +90,13 @@ alignment_values(SparseJoinOp join, SparseAlignmentInputs inputs) {
 
     for (int lhs_row = 0; lhs_row < int(lhs_values.size()); ++lhs_row) {
         auto match = rhs_rows.find(lhs_values[lhs_row]);
-        if (join == SparseJoinOp::Inner && match == rhs_rows.end()) {
+        if (join == SparseJoinOp::Inner && !match.has_value()) {
             continue;
         }
         out.push_back({
             lhs_values[lhs_row],
             static_cast<int32_t>(lhs_row),
-            match == rhs_rows.end() ? -1 : match->second,
+            match.has_value() ? *match : -1,
         });
     }
 
@@ -104,7 +105,7 @@ alignment_values(SparseJoinOp join, SparseAlignmentInputs inputs) {
     }
 
     for (int rhs_row = 0; rhs_row < int(rhs_values.size()); ++rhs_row) {
-        if (lhs_rows.find(rhs_values[rhs_row]) != lhs_rows.end()) {
+        if (lhs_rows.find(rhs_values[rhs_row]).has_value()) {
             continue;
         }
         out.push_back({rhs_values[rhs_row], -1, static_cast<int32_t>(rhs_row)});

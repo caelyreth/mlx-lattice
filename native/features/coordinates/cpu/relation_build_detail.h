@@ -23,9 +23,9 @@ void write_kernel_relation(
                 out_values[out_row], offset, stride, padding
             );
             auto match = rows.find(candidate);
-            if (match != rows.end()) {
+            if (match.has_value()) {
                 edges.push_back({
-                    match->second,
+                    *match,
                     static_cast<int32_t>(out_row),
                     static_cast<int32_t>(kernel),
                 });
@@ -65,9 +65,9 @@ void write_target_kernel_relation(
                 target_values[out_row], offsets[kernel], stride, padding
             );
             auto match = rows.find(candidate);
-            if (match != rows.end()) {
+            if (match.has_value()) {
                 edges.push_back({
-                    match->second,
+                    *match,
                     static_cast<int32_t>(out_row),
                     static_cast<int32_t>(kernel),
                 });

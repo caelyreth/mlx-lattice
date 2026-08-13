@@ -1,6 +1,8 @@
 #include "features/coordinates/metal/runtime_detail.h"
 
 namespace mlx_lattice::coords::metal {
+constexpr int kIdentityFusedKernelCount = 32;
+
 void eval_generic_kernel_relation(
     CoordRelationOp op,
     int rows, // NOLINT(bugprone-easily-swappable-parameters)
@@ -162,6 +164,52 @@ void eval_generic_kernel_relation(
                 },
                 outputs,
                 RelationSlotShape{.rows = rows, .kernel_count = kernel_count}
+            );
+            return;
+        }
+
+        if (kernel_count <= kIdentityFusedKernelCount) {
+            auto init = backend::metal::lattice_kernel(
+                stream, "init_identity_forward_relation_i32", library
+            );
+            encoder.set_compute_pipeline_state(init);
+            encoder.set_input_array(inputs[2], 0);
+            encoder.set_output_array(outputs[RelationCounts], 1);
+            encoder.set_bytes(rows, 2);
+            dispatch_single(encoder);
+
+            auto build = backend::metal::lattice_kernel(
+                stream, "build_identity_forward_relation_i32", library
+            );
+            encoder.set_compute_pipeline_state(build);
+            encoder.set_input_array(inputs[0], 0);
+            encoder.set_input_array(inputs[1], 1);
+            encoder.set_input_array(outputs[RelationBaseOutputCount], 2);
+            encoder.set_output_array(outputs[RelationOutCoords], 3);
+            encoder.set_output_array(outputs[RelationCounts], 4);
+            encoder.set_output_array(outputs[RelationRowOffsets], 5);
+            encoder.set_output_array(outputs[RelationInRows], 6);
+            encoder.set_output_array(outputs[RelationOutRows], 7);
+            encoder.set_output_array(outputs[RelationKernelIds], 8);
+            encoder.set_bytes(rows, 9);
+            encoder.set_bytes(kernel_count, 10);
+            encoder.set_bytes(table_capacity, 11);
+            encoder.dispatch_threadgroups(
+                MTL::Size(static_cast<size_t>(rows), 1, 1),
+                MTL::Size(kIdentityFusedKernelCount, 1, 1)
+            );
+
+            auto finalize = backend::metal::lattice_kernel(
+                stream,
+                "finalize_identity_forward_relation_row_offsets_i32",
+                library
+            );
+            encoder.set_compute_pipeline_state(finalize);
+            encoder.set_output_array(outputs[RelationRowOffsets], 0);
+            encoder.set_input_array(outputs[RelationCounts], 1);
+            encoder.set_bytes(rows, 2);
+            dispatch_1d(
+                encoder, finalize, static_cast<size_t>(rows) + size_t{1}
             );
             return;
         }

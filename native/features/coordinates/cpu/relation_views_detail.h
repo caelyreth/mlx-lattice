@@ -163,12 +163,12 @@ void write_relation_implicit_gemm_view(
                 };
             }
             auto found = source_rows.find(candidate);
-            if (found == source_rows.end() || found->second >= source_active) {
+            if (!found.has_value() || *found >= source_active) {
                 continue;
             }
             out_in_map
                 [static_cast<std::size_t>(out_row) * shape.kernel_count +
-                 kernel] = found->second;
+                 kernel] = *found;
             auto word = kernel / 32;
             auto bit = kernel % 32;
             row_masks
