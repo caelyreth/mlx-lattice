@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
-#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -77,64 +76,8 @@ struct CoordHash {
     }
 };
 
-// Flat open-addressed coordinate -> first-row map used by kernel relation,
-// submanifold relation, implicit-GEMM view construction, and coordinate
-// lookup. std::unordered_map stores each unique coordinate in a separate node,
-// so relation construction pays a heap allocation and pointer chase on every
-// probe. This table keeps coordinates in the caller-owned vector and stores
-// only row indices in a power-of-two linear-probing table at load factor <=
-// 1/2, matching the proven pattern already used by write_generative_relation.
-class CoordRowMap {
-  public:
-    explicit CoordRowMap(const std::vector<Coord>& coords) : coords_(&coords) {
-        std::size_t capacity = 1;
-        while (capacity < std::max<std::size_t>(coords.size() * 2, 1)) {
-            capacity <<= 1;
-        }
-        mask_ = capacity - 1;
-        table_.assign(capacity, -1);
-
-        const CoordHash hasher;
-        for (std::size_t row = 0; row < coords.size(); ++row) {
-            const auto& coord = coords[row];
-            std::size_t slot = hasher(coord) & mask_;
-            while (table_[slot] >= 0) {
-                if ((*coords_)[static_cast<std::size_t>(table_[slot])] ==
-                    coord) {
-                    break;
-                }
-                slot = (slot + 1) & mask_;
-            }
-            if (table_[slot] < 0) {
-                table_[slot] = static_cast<int32_t>(row);
-            }
-        }
-    }
-
-    std::optional<int32_t> find(const Coord& coord) const {
-        if (table_.empty()) {
-            return std::nullopt;
-        }
-        const CoordHash hasher;
-        std::size_t slot = hasher(coord) & mask_;
-        while (table_[slot] >= 0) {
-            const auto stored =
-                (*coords_)[static_cast<std::size_t>(table_[slot])];
-            if (stored == coord) {
-                return table_[slot];
-            }
-            slot = (slot + 1) & mask_;
-        }
-        return std::nullopt;
-    }
-
-  private:
-    const std::vector<Coord>* coords_;
-    std::vector<int32_t> table_;
-    std::size_t mask_ = 0;
-};
-
-CoordRowMap first_row_map(const std::vector<Coord>& coords);
+std::unordered_map<Coord, int32_t, CoordHash>
+first_row_map(const std::vector<Coord>& coords);
 
 std::vector<Coord> read_coords(const mx::array& coords) {
     std::vector<Coord> out;

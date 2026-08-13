@@ -241,10 +241,10 @@ void write_nearest_point_voxel_map(
             )),
         };
         auto match = voxel_rows.find(query);
-        if (!match.has_value()) {
+        if (match == voxel_rows.end()) {
             continue;
         }
-        row_data[static_cast<ptrdiff_t>(point_row) * 8] = *match;
+        row_data[static_cast<ptrdiff_t>(point_row) * 8] = match->second;
         weight_data[static_cast<ptrdiff_t>(point_row) * 8] = 1.0F;
     }
 }
@@ -299,13 +299,13 @@ void write_linear_point_voxel_map(
                 lower[2] + dz,
             };
             auto match = voxel_rows.find(query);
-            if (!match.has_value()) {
+            if (match == voxel_rows.end()) {
                 continue;
             }
             auto wx = dx == 0 ? 1.0F - frac[0] : frac[0];
             auto wy = dy == 0 ? 1.0F - frac[1] : frac[1];
             auto wz = dz == 0 ? 1.0F - frac[2] : frac[2];
-            row_data[base + corner] = *match;
+            row_data[base + corner] = match->second;
             weight_data[base + corner] = wx * wy * wz;
         }
     }
@@ -391,6 +391,12 @@ void write_point_feature_grad(
     }
 }
 
-CoordRowMap first_row_map(const std::vector<Coord>& coords) {
-    return CoordRowMap(coords);
+std::unordered_map<Coord, int32_t, CoordHash>
+first_row_map(const std::vector<Coord>& coords) {
+    std::unordered_map<Coord, int32_t, CoordHash> rows;
+    rows.reserve(coords.size());
+    for (int row = 0; row < int(coords.size()); ++row) {
+        rows.emplace(coords[row], static_cast<int32_t>(row));
+    }
+    return rows;
 }
