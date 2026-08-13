@@ -1063,4 +1063,45 @@ inline void generated_coord_i32(
     );
 }
 
+// The relation edges already enumerate the exact (out_row, kernel_id) ->
+// in_row mapping that the coords-hash implicit-GEMM builder recomputes with a
+// second N*K hash pass. Scattering the existing edges directly into the dense
+// out_in_map and bitwise-ORing the masks reproduces the same view in O(E) with
+// no hash table and no random probe traffic.
+[[kernel]] void build_relation_implicit_gemm_view_from_edges_i32(
+    device const int* in_rows [[buffer(0)]],
+    device const int* out_rows [[buffer(1)]],
+    device const int* kernel_ids [[buffer(2)]],
+    device const int* counts [[buffer(3)]],
+    device int* out_in_map [[buffer(4)]],
+    device atomic_int* row_masks [[buffer(5)]],
+    constant const int& edge_capacity [[buffer(6)]],
+    constant const int& output_rows [[buffer(7)]],
+    constant const int& kernel_count [[buffer(8)]],
+    constant const int& mask_words [[buffer(9)]],
+    uint edge [[thread_position_in_grid]]
+) {
+    int edge_count = min(counts[0], edge_capacity);
+    if (edge >= uint(edge_count)) {
+        return;
+    }
+
+    int in_row = in_rows[edge];
+    int out_row = out_rows[edge];
+    int kernel_id = kernel_ids[edge];
+    if (out_row < 0 || out_row >= output_rows || kernel_id < 0 ||
+        kernel_id >= kernel_count) {
+        return;
+    }
+
+    out_in_map[out_row * kernel_count + kernel_id] = in_row;
+    int word = kernel_id / 32;
+    int bit = kernel_id - word * 32;
+    atomic_fetch_or_explicit(
+        &row_masks[out_row * mask_words + word],
+        int(1u << uint(bit)),
+        memory_order_relaxed
+    );
+}
+
 // MARK: - neighbor relations

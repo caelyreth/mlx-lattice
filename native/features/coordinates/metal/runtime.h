@@ -159,6 +159,13 @@ void eval_relation_implicit_gemm_view(
     std::vector<mx::array>& outputs
 );
 
+void eval_relation_implicit_gemm_view_from_edges(
+    RelationImplicitGemmViewFromEdgesShape shape,
+    const mx::Stream& stream,
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs
+);
+
 void eval_neighbor_relation(
     NeighborRelationOp op,
     NeighborRelationShape shape,

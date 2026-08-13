@@ -599,6 +599,39 @@ void register_coords(nb::module_& module) {
         "Build a direct implicit-GEMM relation view."
     );
     module.def(
+        "build_relation_implicit_gemm_view_from_edges",
+        [](nb::handle in_rows,
+           nb::handle out_rows,
+           nb::handle kernel_ids,
+           nb::handle counts,
+           int output_rows,
+           int kernel_count) {
+            return implicit_gemm_view_tuple(
+                build_relation_implicit_gemm_view_from_edges(
+                    array_arg(in_rows, "in_rows"),
+                    array_arg(out_rows, "out_rows"),
+                    array_arg(kernel_ids, "kernel_ids"),
+                    array_arg(counts, "counts"),
+                    output_rows,
+                    kernel_count
+                )
+            );
+        },
+        "in_rows"_a,
+        "out_rows"_a,
+        "kernel_ids"_a,
+        "counts"_a,
+        "output_rows"_a,
+        "kernel_count"_a,
+        nb::sig(
+            "def build_relation_implicit_gemm_view_from_edges(in_rows: "
+            "mlx.core.array, out_rows: mlx.core.array, kernel_ids: "
+            "mlx.core.array, counts: mlx.core.array, output_rows: int, "
+            "kernel_count: int) -> tuple[mlx.core.array, mlx.core.array]"
+        ),
+        "Build an implicit-GEMM relation view by scattering existing edges."
+    );
+    module.def(
         "build_target_transposed_implicit_gemm_view",
         [](nb::handle source_coords,
            nb::handle source_active_rows,

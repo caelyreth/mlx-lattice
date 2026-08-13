@@ -124,6 +124,28 @@ void eval_relation_grouped_view(
     );
 }
 
+void eval_relation_implicit_gemm_view_from_edges(
+    RelationImplicitGemmViewFromEdgesShape shape,
+    const mx::Stream& stream,
+    const std::vector<mx::array>& inputs,
+    std::vector<mx::array>& outputs
+) {
+    backend::allocate_all(outputs);
+    backend::schedule_cpu(
+        stream,
+        inputs,
+        outputs,
+        [shape](
+            const std::vector<mx::array>& task_inputs,
+            std::vector<mx::array>& task_outputs
+        ) {
+            write_relation_implicit_gemm_view_from_edges(
+                task_outputs, task_inputs, shape
+            );
+        }
+    );
+}
+
 void eval_relation_direct_view(
     RelationGroupedViewShape shape,
     const mx::Stream& stream,
