@@ -137,13 +137,4 @@ NativeRelationImplicitGemmView build_relation_implicit_gemm_view(
     Triple padding
 );
 
-NativeRelationImplicitGemmView build_relation_implicit_gemm_view_from_edges(
-    const mx::array& in_rows,
-    const mx::array& out_rows,
-    const mx::array& kernel_ids,
-    const mx::array& counts,
-    int output_rows,
-    int kernel_count
-);
-
 } // namespace mlx_lattice

@@ -284,29 +284,6 @@ NativeRelationImplicitGemmView build_relation_implicit_gemm_view(
     );
 }
 
-NativeRelationImplicitGemmView build_relation_implicit_gemm_view_from_edges(
-    const mx::array& in_rows,
-    const mx::array& out_rows,
-    const mx::array& kernel_ids,
-    const mx::array& counts,
-    int output_rows,
-    int kernel_count
-) {
-    if (in_rows.ndim() != 1 || out_rows.ndim() != 1 || kernel_ids.ndim() != 1 ||
-        in_rows.dtype() != mx::int32 || out_rows.dtype() != mx::int32 ||
-        kernel_ids.dtype() != mx::int32) {
-        throw std::invalid_argument("edge arrays must be int32 vectors.");
-    }
-    if (output_rows <= 0 || kernel_count <= 0) {
-        throw std::invalid_argument(
-            "output_rows and kernel_count must be positive."
-        );
-    }
-    return make_relation_implicit_gemm_view_from_edges(
-        in_rows, out_rows, kernel_ids, counts, output_rows, kernel_count
-    );
-}
-
 NativeNeighborRelation build_knn_relation(
     const mx::array& source_coords,
     const mx::array& source_active_rows,

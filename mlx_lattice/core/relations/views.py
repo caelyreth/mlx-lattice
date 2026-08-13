@@ -458,13 +458,9 @@ class KernelRelation:
             return view
         from mlx_lattice.core.coords.builders import (
             build_relation_implicit_gemm_view,
-            build_relation_implicit_gemm_view_from_edges,
         )
 
-        if self.contract.kind in ('forward', 'target', 'submanifold'):
-            view = build_relation_implicit_gemm_view_from_edges(self)
-        else:
-            view = build_relation_implicit_gemm_view(self)
+        view = build_relation_implicit_gemm_view(self)
         object.__setattr__(self, 'implicit_gemm', view)
         return view
 

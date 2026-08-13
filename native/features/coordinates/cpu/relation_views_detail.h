@@ -181,45 +181,6 @@ void write_relation_implicit_gemm_view(
     write_i32(outputs[RelationImplicitGemmRowMasks], row_masks);
 }
 
-void write_relation_implicit_gemm_view_from_edges(
-    std::vector<mx::array>& outputs,
-    const std::vector<mx::array>& inputs,
-    RelationImplicitGemmViewFromEdgesShape shape
-) {
-    auto edge_count =
-        std::clamp(read_scalar_i32(inputs[3]), 0, shape.edge_capacity);
-    auto in_rows = inputs[0].data<int32_t>();
-    auto out_rows = inputs[1].data<int32_t>();
-    auto kernel_ids = inputs[2].data<int32_t>();
-
-    std::vector<int32_t> out_in_map(
-        static_cast<std::size_t>(shape.output_rows) * shape.kernel_count, -1
-    );
-    std::vector<int32_t> row_masks(
-        static_cast<std::size_t>(shape.output_rows) * shape.mask_words, 0
-    );
-
-    for (int edge = 0; edge < edge_count; ++edge) {
-        auto out_row = out_rows[edge];
-        auto kernel_id = kernel_ids[edge];
-        if (out_row < 0 || out_row >= shape.output_rows || kernel_id < 0 ||
-            kernel_id >= shape.kernel_count) {
-            continue;
-        }
-        out_in_map
-            [static_cast<std::size_t>(out_row) * shape.kernel_count +
-             kernel_id] = in_rows[edge];
-        auto word = kernel_id / 32;
-        auto bit = kernel_id % 32;
-        row_masks
-            [static_cast<std::size_t>(out_row) * shape.mask_words + word] |=
-            int32_t(uint32_t(1) << bit);
-    }
-
-    write_i32(outputs[RelationImplicitGemmOutInMap], out_in_map, -1);
-    write_i32(outputs[RelationImplicitGemmRowMasks], row_masks);
-}
-
 void write_relation_direct_view(
     std::vector<mx::array>& outputs,
     const std::vector<mx::array>& inputs,

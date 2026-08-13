@@ -80,34 +80,6 @@ def build_relation_implicit_gemm_view(
     return RelationImplicitGemmView(out_in_map, row_masks=row_masks)
 
 
-def build_relation_implicit_gemm_view_from_edges(
-    relation: KernelRelation,
-) -> RelationImplicitGemmView:
-    """Build the implicit-GEMM view by scattering the relation's edges.
-
-    The relation's edge arrays already enumerate the exact
-    ``(out_row, kernel_id) -> in_row`` mapping. Scattering them into the dense
-    ``out_in_map`` reproduces the coords-hash builder's output in ``O(E)``
-    without rebuilding a hash table or re-probing ``N * K`` candidate
-    coordinates.
-    """
-    if relation.n_out_capacity is None or relation.n_kernels is None:
-        raise ValueError(
-            'kernel relation is missing static shape metadata.'
-        )
-    out_in_map, row_masks = (
-        ext.build_relation_implicit_gemm_view_from_edges(
-            relation.edges.in_rows,
-            relation.edges.out_rows,
-            relation.edges.kernel_ids,
-            relation.counts,
-            relation.n_out_capacity,
-            relation.n_kernels,
-        )
-    )
-    return RelationImplicitGemmView(out_in_map, row_masks=row_masks)
-
-
 def build_target_transposed_implicit_gemm_view(
     source_coords: mx.array,
     target_coords: mx.array,

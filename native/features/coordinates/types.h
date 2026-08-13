@@ -249,30 +249,6 @@ inline bool operator!=(
     return !(lhs == rhs);
 }
 
-struct RelationImplicitGemmViewFromEdgesShape {
-    int edge_capacity;
-    int output_rows;
-    int kernel_count;
-    int mask_words;
-};
-
-inline bool operator==(
-    RelationImplicitGemmViewFromEdgesShape lhs,
-    RelationImplicitGemmViewFromEdgesShape rhs
-) {
-    return lhs.edge_capacity == rhs.edge_capacity &&
-           lhs.output_rows == rhs.output_rows &&
-           lhs.kernel_count == rhs.kernel_count &&
-           lhs.mask_words == rhs.mask_words;
-}
-
-inline bool operator!=(
-    RelationImplicitGemmViewFromEdgesShape lhs,
-    RelationImplicitGemmViewFromEdgesShape rhs
-) {
-    return !(lhs == rhs);
-}
-
 struct VoxelFeatureShape {
     int point_rows;
     int voxel_rows;

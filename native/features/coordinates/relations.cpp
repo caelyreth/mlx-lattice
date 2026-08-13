@@ -433,49 +433,6 @@ class RelationImplicitGemmView final : public mx::Primitive {
     RelationImplicitGemmViewShape shape_;
 };
 
-class RelationImplicitGemmViewFromEdges final : public mx::Primitive {
-  public:
-    RelationImplicitGemmViewFromEdges(
-        mx::Stream stream,
-        RelationImplicitGemmViewFromEdgesShape shape
-    )
-        : mx::Primitive(stream), shape_(shape) {}
-
-    void eval_cpu(
-        const std::vector<mx::array>& inputs,
-        std::vector<mx::array>& outputs
-    ) override {
-        coords::cpu::eval_relation_implicit_gemm_view_from_edges(
-            shape_, stream(), inputs, outputs
-        );
-    }
-
-    void eval_gpu(
-        const std::vector<mx::array>& inputs,
-        std::vector<mx::array>& outputs
-    ) override {
-        coords::metal::eval_relation_implicit_gemm_view_from_edges(
-            shape_, stream(), inputs, outputs
-        );
-    }
-
-    const char* name() const override {
-        return "lattice::RelationImplicitGemmViewFromEdges";
-    }
-
-    bool is_equivalent(const mx::Primitive& other) const override {
-        if (typeid(other) != typeid(RelationImplicitGemmViewFromEdges)) {
-            return false;
-        }
-        const auto& view =
-            static_cast<const RelationImplicitGemmViewFromEdges&>(other);
-        return shape_ == view.shape_;
-    }
-
-  private:
-    RelationImplicitGemmViewFromEdgesShape shape_;
-};
-
 } // namespace
 
 NativeRelationGroupedView make_relation_grouped_view(
@@ -572,42 +529,6 @@ NativeRelationImplicitGemmView make_relation_implicit_gemm_view(
             mx::contiguous(output_coords, false, device),
             mx::contiguous(output_active_rows, false, device),
             mx::contiguous(offsets, false, device),
-        }
-    );
-    return {
-        outputs[RelationImplicitGemmOutInMap],
-        outputs[RelationImplicitGemmRowMasks],
-    };
-}
-
-NativeRelationImplicitGemmView make_relation_implicit_gemm_view_from_edges(
-    const mx::array& in_rows,
-    const mx::array& out_rows,
-    const mx::array& kernel_ids,
-    const mx::array& counts,
-    int output_rows,
-    int kernel_count
-) {
-    auto mask_words = (kernel_count + 31) / 32;
-    auto shape = RelationImplicitGemmViewFromEdgesShape{
-        in_rows.shape(0),
-        output_rows,
-        kernel_count,
-        mask_words,
-    };
-    auto device = coord_device();
-    auto outputs = mx::array::make_arrays(
-        {mx::Shape{output_rows, kernel_count},
-         mx::Shape{output_rows, mask_words}},
-        {mx::int32, mx::int32},
-        std::make_shared<RelationImplicitGemmViewFromEdges>(
-            coord_stream(device), shape
-        ),
-        {
-            mx::contiguous(in_rows, false, device),
-            mx::contiguous(out_rows, false, device),
-            mx::contiguous(kernel_ids, false, device),
-            mx::contiguous(counts, false, device),
         }
     );
     return {

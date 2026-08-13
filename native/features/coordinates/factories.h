@@ -136,15 +136,6 @@ NativeRelationImplicitGemmView make_relation_implicit_gemm_view(
     Triple padding
 );
 
-NativeRelationImplicitGemmView make_relation_implicit_gemm_view_from_edges(
-    const mx::array& in_rows,
-    const mx::array& out_rows,
-    const mx::array& kernel_ids,
-    const mx::array& counts,
-    int output_rows,
-    int kernel_count
-);
-
 NativeNeighborRelation make_knn_relation(
     const mx::array& source_coords,
     const mx::array& source_active_rows,
