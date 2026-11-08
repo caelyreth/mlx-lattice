@@ -64,15 +64,19 @@ Convolution route matrix
      - Valid packed metadata, feature dtype ``float16`` or ``float32``
      - Public output order.
    * - Sorted quantized implicit-GEMM
-     - fp16 features, sorted plan present, ``K=27``, ``C_in,C_out`` in
-       ``{32,64}``, storage channels equal logical channels, group size no
-       larger than ``C_in``, TensorOps capability not unavailable
+     - fp16 features, sorted plan present, ``K<=32``, storage channels and
+       ``C_out`` in ``{16,32,64,128}``, group size no larger than storage
+       channels, TensorOps capability not unavailable
      - Computes sorted temporary then reorders.
    * - TensorOps quantized contraction
-     - fp16 features, sorted plan, ``K=27``, ``C_in,C_out`` in ``{32,64}``,
-       storage channels equal logical channels, ``group_size == C_in``,
-       neural acceleration
+     - fp16 features, sorted plan, ``K<=32``, storage channels and ``C_out``
+       in ``{16,32,64,128}``, ``group_size == storage channels``, neural
+       acceleration
      - Public output order.
+
+Logical input channels may be narrower than packed storage. The sorted
+quantized path pads features to the storage width; the padding is zero and does
+not change the contraction.
 
 The direct packed Metal kernels dispatch by feature dtype and bit width:
 

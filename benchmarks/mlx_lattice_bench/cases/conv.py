@@ -639,7 +639,7 @@ def _density_params(
     for item in _conv_param_grid(
         preset,
         n_values=n_values,
-        channels=(32, 64) if channels is None else channels,
+        channels=(16, 32, 64, 128) if channels is None else channels,
         channel_pairs=channel_pairs,
     ):
         for layout in SPARSE_LAYOUTS:

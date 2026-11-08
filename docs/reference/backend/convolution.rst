@@ -45,9 +45,10 @@ Semantic map kinds
      - ``CoordinateManager.generative_relation``
      - Generated support from a transpose-convolution rule.
 
-``forward``, ``target``, and ``submanifold`` map kinds are considered by the
-sorted implicit-GEMM forward route. Transposed and generative convolutions use
-relation traversal for their current public path.
+Kernel relations for ``forward``, ``target``, ``submanifold``, ``transposed``,
+and ``generative`` are eligible for the sorted implicit-GEMM forward route.
+Caller-owned target-transpose views use the same eligible TensorOps route and
+fall back to the generic gather when the shape predicate fails.
 
 Weight-normalized routes
 ------------------------
@@ -110,21 +111,24 @@ Floating forward routes
      - fp32 features when no gather/vector route is selected
      - Accumulates by relation edge.
 
-Sorted fp16 implicit-GEMM
--------------------------
+Sorted floating-point implicit-GEMM
+-----------------------------------
 
 The Python predicate for the sorted floating route is:
 
 .. math::
 
    \operatorname{kind} \in
-   \{\text{forward}, \text{target}, \text{submanifold}\},
-   \quad X,W \in \mathrm{fp16},
-   \quad K=27,
-   \quad C_{in}=C_{out}\in\{32,64\}.
+   \{\text{forward}, \text{target}, \text{submanifold},
+   \text{transposed}, \text{generative}\},
+   \quad X,W \in \{\mathrm{fp16},\mathrm{fp32}\},
+   \quad \operatorname{dtype}(X)=\operatorname{dtype}(W),
+   \quad K\leq 32,
+   \quad C_{in},C_{out}\in\{16,32,64,128\}.
 
 For a 5D dense weight, the Python layer maps
-``(C, 3, 3, 3, C)`` into a contiguous ``(27, C, C)`` tensor before dispatch.
+``(C_out, Kx, Ky, Kz, C_in)`` into a contiguous ``(K, C_in, C_out)`` tensor
+before dispatch. Input and output channel counts need not match.
 
 The Metal runtime then chooses between:
 
@@ -136,20 +140,26 @@ The Metal runtime then chooses between:
      - Additional predicate
      - Kernel family
    * - TensorOps sorted contraction
-     - Neural-accelerator capability, contiguous fp16 features/weights,
-       sorted relation view
-     - Row-stationary TensorOps kernels with 64-row tiles.
+     - Neural-accelerator capability, contiguous matching fp16 or fp32
+       features/weights, sorted relation view
+     - Row-stationary TensorOps kernels with 32- or 64-row tiles, compiled for
+       every pair of ``C_in`` and ``C_out`` in the predicate.
    * - Direct sorted reference route
      - Same shape/layout predicate but TensorOps is not preferred
-     - Row-stationary direct Metal kernels for C32/C64.
+     - General direct Metal kernel.
+
+FP16 TensorOps kernels use FP32 accumulation when either channel edge is 16,
+and use the faster FP16 accumulation tile for the C32/C64/C128 family. FP32
+TensorOps kernels use FP32 accumulation throughout. Execution stores the
+declared feature dtype.
 
 The sorted view stores:
 
 .. math::
 
-   \texttt{sorted\_out\_in\_map} \in \mathbb{Z}^{N_{out}\times 27},
+   \texttt{sorted\_out\_in\_map} \in \mathbb{Z}^{N_{out}\times K},
    \qquad
-   \texttt{sorted\_kv\_out\_in\_map} \in \mathbb{Z}^{27\times N_{out}}.
+   \texttt{sorted\_kv\_out\_in\_map} \in \mathbb{Z}^{K\times N_{out}}.
 
 ``reorder_rows`` maps sorted output rows back to public output order, and
 ``tile_masks`` stores occupancy masks for 64-row tiles.
@@ -173,15 +183,19 @@ scales, affine biases, and group size ``32``, ``64``, or ``128``.
      - Metal kernels dispatch by feature dtype and bit width:
        fp16/fp32 × int4/int8.
    * - Sorted quantized implicit-GEMM
-     - Sorted plan present, fp16 features, ``K=27``, ``C_in`` and ``C_out`` in
-       ``{32,64}``, storage channels equal logical channels, group size no
-       larger than ``C_in``, TensorOps tier not unavailable
+     - Sorted plan present, fp16 features, ``K<=32``, storage channels and
+       ``C_out`` in ``{16,32,64,128}``, group size no larger than storage
+       channels, TensorOps tier not unavailable
      - Contracts in sorted order and reorders output rows.
    * - TensorOps quantized contraction
-     - fp16 features, ``K=27``, ``C_in`` and ``C_out`` in ``{32,64}``, storage
-       channels equal logical channels, ``group_size == C_in``, neural
+     - fp16 features, ``K<=32``, storage channels and ``C_out`` in
+       ``{16,32,64,128}``, ``group_size == storage channels``, neural
        acceleration
      - Dequantizes a temporary fp16 weight tile and runs TensorOps contraction.
+
+When logical ``C_in`` is smaller than packed storage, the Python layer pads
+features with zeros to the storage width before TensorOps execution. The zero
+padding leaves the logical contraction unchanged.
 
 The direct packed route computes the affine reconstruction per group:
 
@@ -214,7 +228,7 @@ Backward execution has its own Metal route selection:
      - Specialized dense-channel kernels; grouped dense route is selected at
        larger input capacities.
    * - Weight gradient TensorOps
-     - ``C_in`` and ``C_out`` in ``{16,32,64}``, ``K >= 16``, input capacity at
+     - ``C_in`` and ``C_out`` in ``{16,32,64,128}``, ``K >= 16``, input capacity at
        least ``32768``, neural acceleration
      - Partitioned TensorOps contraction followed by reduction.
    * - Weight gradient classic kernels

@@ -91,9 +91,9 @@ Route predicates by operation
        identity, and shares compatible sparse-convolution backend kernels.
    * - Transposed convolution
      - ``conv_transpose3d`` or ``generative_conv_transpose3d``
-     - Builds transposed or generative relation; sorted implicit-GEMM is not
-       selected because the relation kind is not ``forward``/``target``/
-       ``submanifold``.
+     - Builds transposed or generative relation; eligible floating channel shapes
+       use the sorted implicit-GEMM TensorOps route. Explicit target support
+       uses the same route through the target-transposed view.
    * - Local pooling
      - ``float32`` features, kernel relation
      - Metal/CPU sparse reduction kernels.
@@ -142,8 +142,9 @@ The route selector validates public contracts before native execution:
   JVP/VJP support.
 * Packed quantized convolution requires int4 or int8 packed ``uint32`` weights,
   scale/bias arrays matching feature dtype, and group size in ``{32, 64, 128}``.
-* Sorted fp16 implicit-GEMM routes require relation metadata that can produce
-  the sorted implicit-GEMM view.
+* Sorted floating-point implicit-GEMM routes require matching fp16 or fp32
+  features and weights plus relation metadata that can produce the sorted
+  implicit-GEMM view.
 
 When a specialized route predicate fails, execution uses the more general route
 for the same public operation if the public input is otherwise valid.

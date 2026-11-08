@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from lattice_contract import submanifold_conv3d_f32_to_f64
 
+import mlx_lattice.ops.conv as conv_ops
 from mlx_lattice import SparseTensor
 from mlx_lattice.core import dequantize_weight, quantize_weight
 from mlx_lattice.ops import (
@@ -35,6 +36,8 @@ pytestmark = [
     pytest.mark.conv,
     pytest.mark.usefixtures('selected_backend'),
 ]
+
+TENSOR_OP_CHANNELS = (16, 32, 64, 128)
 
 
 def test_conv3d_pointwise_matches_dense_linear_contract() -> None:
@@ -93,7 +96,7 @@ def test_normalized_pointwise_convolution_bypasses_weight_norm() -> None:
 
 @pytest.mark.parametrize(
     ('in_channels', 'out_channels'),
-    ((64, 16), (16, 32), (16, 16), (64, 14)),
+    ((48, 48), (64, 14)),
 )
 def test_csr_normalization_denominator_is_exact(
     selected_backend,
@@ -632,6 +635,655 @@ def test_subm_conv3d_fp16_rectangular_out_channels_matches_fp32(
     assert error <= 0.05 * scale
 
 
+def test_generic_fp16_c16_large_submanifold_matches_fp32(
+    selected_backend,
+    monkeypatch,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('generic float16 relation kernel is Metal-only')
+    monkeypatch.setattr(
+        _relation_exec,
+        '_can_use_sorted_implicit_gemm',
+        lambda *args: False,
+    )
+    rows = 5_000
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack(
+        (
+            zeros,
+            axis,
+            axis % 31,
+            (axis // 31) % 7,
+        ),
+        axis=1,
+    )
+    feats = mx.arange(rows * 16, dtype=mx.float32).reshape(rows, 16) % 17
+    feats = (feats - 8.0) / 17.0
+    weight = mx.arange(16 * 27 * 16, dtype=mx.float32) % 19
+    weight = ((weight - 9.0) / 19.0 * 0.02).reshape(16, 3, 3, 3, 16)
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference = subm_conv3d(
+            SparseTensor(coords, feats),
+            weight,
+            kernel_size=3,
+        ).feats
+        mx.eval(reference)
+    finally:
+        mx.set_default_device(previous)
+
+    result = subm_conv3d(
+        SparseTensor(coords, feats.astype(mx.float16)),
+        weight.astype(mx.float16),
+        kernel_size=3,
+    ).feats
+    mx.eval(result)
+
+    assert result.dtype == mx.float16
+    assert tuple(result.shape) == (rows, 16)
+    assert bool(mx.all(mx.isfinite(result)).item())
+    scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+    error = float(
+        mx.max(mx.abs(result.astype(mx.float32) - reference)).item()
+    )
+    assert error <= 5e-3 * scale
+
+
+def test_generic_fp16_c16_target_and_generative_match_fp32(
+    selected_backend,
+    monkeypatch,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('generic float16 relation kernels are Metal-only')
+    monkeypatch.setattr(
+        _relation_exec,
+        '_can_use_sorted_implicit_gemm',
+        lambda *args: False,
+    )
+
+    def line(rows: int, stride: int = 1):
+        axis = mx.arange(rows, dtype=mx.int32) * stride
+        zeros = mx.zeros((rows,), dtype=mx.int32)
+        return mx.stack((zeros, axis, zeros, zeros), axis=1)
+
+    rows = 5_000
+    source = line(rows)
+    target = line(rows // 2, 2)
+    feats = mx.arange(rows * 16, dtype=mx.float32).reshape(rows, 16)
+    feats = (feats % 23 - 11.0) / 23.0
+    weight = mx.arange(16 * 8 * 16, dtype=mx.float32) % 17
+    weight = ((weight - 8.0) / 17.0 * 0.02).reshape(16, 2, 2, 2, 16)
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        target_reference = conv3d(
+            SparseTensor(source, feats),
+            weight,
+            kernel_size=2,
+            stride=2,
+            coordinates=SparseTensor(
+                target,
+                mx.zeros((rows // 2, 1), dtype=mx.float32),
+                stride=2,
+            ),
+        ).feats
+        mx.eval(target_reference)
+
+        gen_rows = 1_250
+        gen_source = line(gen_rows, 4)
+        gen_feats = feats[:gen_rows]
+        gen_reference = generative_conv_transpose3d(
+            SparseTensor(gen_source, gen_feats, stride=4),
+            weight,
+            kernel_size=2,
+            stride=2,
+        ).feats
+        mx.eval(gen_reference)
+    finally:
+        mx.set_default_device(previous)
+
+    target_result = conv3d(
+        SparseTensor(source, feats.astype(mx.float16)),
+        weight.astype(mx.float16),
+        kernel_size=2,
+        stride=2,
+        coordinates=SparseTensor(
+            target,
+            mx.zeros((rows // 2, 1), dtype=mx.float16),
+            stride=2,
+        ),
+    ).feats
+    gen_result = generative_conv_transpose3d(
+        SparseTensor(
+            gen_source,
+            gen_feats.astype(mx.float16),
+            stride=4,
+        ),
+        weight.astype(mx.float16),
+        kernel_size=2,
+        stride=2,
+    ).feats
+    mx.eval(target_result, gen_result)
+
+    for result, reference in (
+        (target_result, target_reference),
+        (gen_result, gen_reference),
+    ):
+        assert bool(mx.all(mx.isfinite(result)).item())
+        scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+        error = float(
+            mx.max(mx.abs(result.astype(mx.float32) - reference)).item()
+        )
+        assert error <= 5e-3 * scale
+
+
+@pytest.mark.parametrize('in_channels', TENSOR_OP_CHANNELS)
+@pytest.mark.parametrize('out_channels', TENSOR_OP_CHANNELS)
+def test_sorted_tensorops_channel_matrix_matches_fp32(
+    selected_backend,
+    monkeypatch,
+    in_channels: int,
+    out_channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    calls = []
+    original = _relation_exec.sparse_conv_features_sorted_from_relation
+
+    def counted(feats, weight, relation, **kwargs):
+        calls.append((tuple(feats.shape), tuple(weight.shape)))
+        return original(feats, weight, relation, **kwargs)
+
+    monkeypatch.setattr(
+        _relation_exec,
+        'sparse_conv_features_sorted_from_relation',
+        counted,
+    )
+    rows = 48
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis, zeros, zeros), axis=1)
+    key = mx.random.key(in_channels * 1000 + out_channels)
+    feats32 = mx.random.normal(
+        (rows, in_channels), dtype=mx.float32, key=key
+    )
+    weight32 = mx.random.normal(
+        (out_channels, 3, 3, 3, in_channels),
+        dtype=mx.float32,
+        key=mx.random.key(in_channels * 1000 + out_channels + 1),
+    )
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference = subm_conv3d(
+            SparseTensor(coords, feats32),
+            weight32,
+            kernel_size=3,
+        ).feats
+        mx.eval(reference)
+    finally:
+        mx.set_default_device(previous)
+
+    result = subm_conv3d(
+        SparseTensor(coords, feats32.astype(mx.float16)),
+        weight32.astype(mx.float16),
+        kernel_size=3,
+    ).feats
+    mx.eval(result)
+
+    assert calls
+    assert tuple(result.shape) == (rows, out_channels)
+    assert bool(mx.all(mx.isfinite(result)).item())
+    scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+    error = float(
+        mx.max(mx.abs(result.astype(mx.float32) - reference)).item()
+    )
+    assert error <= 5e-3 * scale
+
+
+@pytest.mark.parametrize('in_channels', TENSOR_OP_CHANNELS)
+@pytest.mark.parametrize('out_channels', TENSOR_OP_CHANNELS)
+def test_sorted_tensorops_float32_channel_matrix_matches_cpu(
+    selected_backend,
+    monkeypatch,
+    in_channels: int,
+    out_channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    calls = []
+    original = _relation_exec.sparse_conv_features_sorted_from_relation
+
+    def counted(feats, weight, relation, **kwargs):
+        calls.append((tuple(feats.shape), tuple(weight.shape)))
+        return original(feats, weight, relation, **kwargs)
+
+    monkeypatch.setattr(
+        _relation_exec,
+        'sparse_conv_features_sorted_from_relation',
+        counted,
+    )
+    rows = 48
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis, zeros, zeros), axis=1)
+    key = in_channels * 1000 + out_channels + 11
+    feats = mx.random.normal(
+        (rows, in_channels), dtype=mx.float32, key=mx.random.key(key)
+    )
+    weight = mx.random.normal(
+        (out_channels, 3, 3, 3, in_channels),
+        dtype=mx.float32,
+        key=mx.random.key(key + 1),
+    )
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference = subm_conv3d(
+            SparseTensor(coords, feats),
+            weight,
+            kernel_size=3,
+        ).feats
+        mx.eval(reference)
+    finally:
+        mx.set_default_device(previous)
+
+    result = subm_conv3d(
+        SparseTensor(coords, feats),
+        weight,
+        kernel_size=3,
+    ).feats
+    mx.eval(result)
+
+    assert calls
+    scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+    error = float(mx.max(mx.abs(result - reference)).item())
+    assert error <= 5e-3 * scale
+
+
+def test_sorted_tensorops_float32_tile64_matches_cpu(
+    selected_backend,
+    monkeypatch,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    calls = []
+    original = _relation_exec.sparse_conv_features_sorted_from_relation
+
+    def counted(feats, weight, relation, **kwargs):
+        calls.append(relation.n_out_capacity)
+        return original(feats, weight, relation, **kwargs)
+
+    monkeypatch.setattr(
+        _relation_exec,
+        'sparse_conv_features_sorted_from_relation',
+        counted,
+    )
+    rows = 5_000
+    in_channels = 32
+    out_channels = 64
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis, zeros, zeros), axis=1)
+    feats = mx.random.normal(
+        (rows, in_channels), dtype=mx.float32, key=mx.random.key(31)
+    )
+    weight = mx.random.normal(
+        (out_channels, 3, 3, 3, in_channels),
+        dtype=mx.float32,
+        key=mx.random.key(32),
+    )
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference = subm_conv3d(
+            SparseTensor(coords, feats),
+            weight,
+            kernel_size=3,
+        ).feats
+        mx.eval(reference)
+    finally:
+        mx.set_default_device(previous)
+
+    result = subm_conv3d(
+        SparseTensor(coords, feats),
+        weight,
+        kernel_size=3,
+    ).feats
+    mx.eval(result)
+
+    assert calls == [rows]
+    scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+    error = float(mx.max(mx.abs(result - reference)).item())
+    assert error <= 5e-3 * scale
+
+
+@pytest.mark.parametrize('channels', (16, 128))
+def test_sorted_tensorops_large_channel_tiles_match_fp32(
+    selected_backend,
+    monkeypatch,
+    channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    calls = []
+    original = _relation_exec.sparse_conv_features_sorted_from_relation
+
+    def counted(feats, weight, relation, **kwargs):
+        calls.append(relation.n_out_capacity)
+        return original(feats, weight, relation, **kwargs)
+
+    monkeypatch.setattr(
+        _relation_exec,
+        'sparse_conv_features_sorted_from_relation',
+        counted,
+    )
+    rows = 5_000
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis, zeros, zeros), axis=1)
+    feats32 = mx.random.normal(
+        (rows, channels), dtype=mx.float32, key=mx.random.key(channels)
+    )
+    weight32 = mx.random.normal(
+        (channels, 3, 3, 3, channels),
+        dtype=mx.float32,
+        key=mx.random.key(channels + 1),
+    )
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference = subm_conv3d(
+            SparseTensor(coords, feats32),
+            weight32,
+            kernel_size=3,
+        ).feats
+        mx.eval(reference)
+    finally:
+        mx.set_default_device(previous)
+
+    result = subm_conv3d(
+        SparseTensor(coords, feats32.astype(mx.float16)),
+        weight32.astype(mx.float16),
+        kernel_size=3,
+    ).feats
+    mx.eval(result)
+
+    assert calls
+    scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+    error = float(
+        mx.max(mx.abs(result.astype(mx.float32) - reference)).item()
+    )
+    assert error <= 5e-3 * scale
+
+
+@pytest.mark.parametrize('kind', ('target', 'generative', 'transposed'))
+@pytest.mark.parametrize(
+    ('in_channels', 'out_channels'),
+    ((16, 16), (128, 128), (16, 128), (128, 16)),
+)
+def test_sorted_tensorops_k8_relations_match_fp32(
+    selected_backend,
+    monkeypatch,
+    kind: str,
+    in_channels: int,
+    out_channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    calls = []
+    original = _relation_exec.sparse_conv_features_sorted_from_relation
+
+    def counted(feats, weight, relation, **kwargs):
+        calls.append(relation.contract.kind)
+        return original(feats, weight, relation, **kwargs)
+
+    monkeypatch.setattr(
+        _relation_exec,
+        'sparse_conv_features_sorted_from_relation',
+        counted,
+    )
+    rows = 256
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis * 2, zeros, zeros), axis=1)
+    target = mx.stack(
+        (
+            zeros[: rows // 2],
+            axis[: rows // 2] * 2,
+            zeros[: rows // 2],
+            zeros[: rows // 2],
+        ),
+        axis=1,
+    )
+    feats32 = mx.random.normal(
+        (rows, in_channels),
+        dtype=mx.float32,
+        key=mx.random.key(in_channels),
+    )
+    weight32 = mx.random.normal(
+        (out_channels, 2, 2, 2, in_channels),
+        dtype=mx.float32,
+        key=mx.random.key(in_channels + out_channels),
+    )
+
+    def execute(feats, weight):
+        if kind == 'target':
+            source = SparseTensor(coords, feats)
+            return conv3d(
+                source,
+                weight,
+                kernel_size=2,
+                stride=2,
+                coordinates=SparseTensor(
+                    target,
+                    mx.zeros((rows // 2, 1), dtype=feats.dtype),
+                    stride=2,
+                ),
+            ).feats
+        source = SparseTensor(coords, feats, stride=2)
+        if kind == 'generative':
+            return generative_conv_transpose3d(
+                source,
+                weight,
+                kernel_size=2,
+                stride=1,
+            ).feats
+        return conv_transpose3d(
+            source,
+            weight,
+            kernel_size=2,
+            stride=1,
+        ).feats
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference = execute(feats32, weight32)
+        mx.eval(reference)
+    finally:
+        mx.set_default_device(previous)
+
+    result = execute(
+        feats32.astype(mx.float16), weight32.astype(mx.float16)
+    )
+    mx.eval(result)
+
+    assert calls
+    scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+    error = float(
+        mx.max(mx.abs(result.astype(mx.float32) - reference)).item()
+    )
+    assert error <= 5e-3 * scale
+
+
+@pytest.mark.parametrize(
+    ('in_channels', 'out_channels'),
+    ((16, 16), (128, 128), (16, 128), (128, 16)),
+)
+def test_sorted_tensorops_target_transposed_matrix_matches_fp32(
+    selected_backend,
+    monkeypatch,
+    in_channels: int,
+    out_channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    calls = []
+    original = conv_ops.sparse_conv_features_sorted_from_view
+
+    def counted(feats, weight, view):
+        calls.append(tuple(view.out_in_map.shape))
+        return original(feats, weight, view)
+
+    monkeypatch.setattr(
+        conv_ops,
+        'sparse_conv_features_sorted_from_view',
+        counted,
+    )
+    rows = 128
+    axis = mx.arange(rows, dtype=mx.int32)
+    target_axis = mx.arange(2 * rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    target_zeros = mx.zeros((2 * rows,), dtype=mx.int32)
+    source_coords = mx.stack((zeros, axis * 4, zeros, zeros), axis=1)
+    target_coords = mx.stack(
+        (target_zeros, target_axis * 2, target_zeros, target_zeros),
+        axis=1,
+    )
+    feats32 = mx.random.normal(
+        (rows, in_channels),
+        dtype=mx.float32,
+        key=mx.random.key(in_channels),
+    )
+    weight32 = mx.random.normal(
+        (out_channels, 2, 2, 2, in_channels),
+        dtype=mx.float32,
+        key=mx.random.key(in_channels + out_channels),
+    )
+
+    def execute(feats, weight):
+        source = SparseTensor(source_coords, feats, stride=4)
+        target = SparseTensor(
+            target_coords,
+            mx.zeros((2 * rows, 1), dtype=feats.dtype),
+            stride=2,
+        )
+        return conv_transpose3d(
+            source,
+            weight,
+            kernel_size=2,
+            stride=2,
+            coordinates=target,
+        ).feats
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference = execute(feats32, weight32)
+        mx.eval(reference)
+    finally:
+        mx.set_default_device(previous)
+
+    result = execute(
+        feats32.astype(mx.float16), weight32.astype(mx.float16)
+    )
+    mx.eval(result)
+
+    assert calls
+    scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+    error = float(
+        mx.max(mx.abs(result.astype(mx.float32) - reference)).item()
+    )
+    assert error <= 5e-3 * scale
+
+
+def test_target_transposed_tensorops_preserves_autodiff(
+    selected_backend,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted TensorOps convolution is Metal-only')
+    rows = 64
+    channels = 16
+    axis = mx.arange(rows, dtype=mx.int32)
+    target_axis = mx.arange(2 * rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    target_zeros = mx.zeros((2 * rows,), dtype=mx.int32)
+    source_coords = mx.stack((zeros, axis * 4, zeros, zeros), axis=1)
+    target_coords = mx.stack(
+        (target_zeros, target_axis * 2, target_zeros, target_zeros),
+        axis=1,
+    )
+    feats32 = mx.random.normal(
+        (rows, channels), dtype=mx.float32, key=mx.random.key(21)
+    )
+    weight32 = mx.random.normal(
+        (channels, 2, 2, 2, channels),
+        dtype=mx.float32,
+        key=mx.random.key(22),
+    )
+
+    def execute(feats, weight):
+        source = SparseTensor(source_coords, feats, stride=4)
+        target = SparseTensor(
+            target_coords,
+            mx.zeros((2 * rows, 1), dtype=feats.dtype),
+            stride=2,
+        )
+        return conv_transpose3d(
+            source,
+            weight,
+            kernel_size=2,
+            stride=2,
+            coordinates=target,
+        ).feats
+
+    def loss(feats, weight):
+        return mx.sum(execute(feats, weight).astype(mx.float32))
+
+    previous = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        reference_grads = mx.grad(loss, argnums=(0, 1))(feats32, weight32)
+        _, reference_jvps = mx.jvp(
+            execute,
+            (feats32, weight32),
+            (mx.zeros_like(feats32), mx.ones_like(weight32)),
+        )
+        mx.eval(*reference_grads, *reference_jvps)
+    finally:
+        mx.set_default_device(previous)
+
+    feats16 = feats32.astype(mx.float16)
+    weight16 = weight32.astype(mx.float16)
+    grads = mx.grad(loss, argnums=(0, 1))(feats16, weight16)
+    _, jvps = mx.jvp(
+        execute,
+        (feats16, weight16),
+        (mx.zeros_like(feats16), mx.ones_like(weight16)),
+    )
+    mx.eval(*grads, *jvps)
+
+    for actual, reference in (
+        (grads[0], reference_grads[0]),
+        (grads[1], reference_grads[1]),
+        (jvps[0], reference_jvps[0]),
+    ):
+        scale = max(1.0, float(mx.max(mx.abs(reference)).item()))
+        error = float(
+            mx.max(mx.abs(actual.astype(mx.float32) - reference)).item()
+        )
+        assert error <= 5e-3 * scale
+
+
 def test_generative_conv_transpose3d_merges_coincident_output_coords(
     selected_backend,
 ) -> None:
@@ -773,40 +1425,118 @@ def test_packed_quantized_convolution_matches_dequantized_contract(
     assert memory_packed.nbytes < memory_weight.nbytes
 
 
+@pytest.mark.parametrize('in_channels', TENSOR_OP_CHANNELS)
+@pytest.mark.parametrize('out_channels', TENSOR_OP_CHANNELS)
 @pytest.mark.parametrize('bits', [4, 8])
-def test_sorted_quantized_implicit_gemm_matches_dequantized_contract(
+@pytest.mark.parametrize('fused', [False, True])
+def test_sorted_quantized_implicit_gemm_channel_matrix(
+    selected_backend,
     bits: int,
+    fused: bool,
+    in_channels: int,
+    out_channels: int,
 ) -> None:
-    rows = 96
-    in_channels = 64
-    out_channels = 32
-    coords = mx.array(
-        [[0, index, 0, 0] for index in range(rows)],
-        dtype=mx.int32,
-    )
-    feats = mx.array(
-        [
-            [
-                ((row + 1) * (channel + 3) % 23) / 23
-                for channel in range(in_channels)
-            ]
-            for row in range(rows)
-        ],
+    if selected_backend.name != 'metal':
+        pytest.skip('TensorOps quantized convolution is Metal-only')
+    rows = 48
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis, zeros, zeros), axis=1)
+    key = in_channels * 1000 + out_channels
+    feats = mx.random.normal(
+        (rows, in_channels),
         dtype=mx.float16,
+        key=mx.random.key(key),
     )
-    weight = mx.array(
-        [
-            ((index % 31) - 15) / 31
-            for index in range(out_channels * 27 * in_channels)
-        ],
-        dtype=mx.float16,
-    ).reshape((out_channels, 3, 3, 3, in_channels))
-    packed = quantize_weight(weight, bits=bits)
+    weight = (
+        mx.random.normal(
+            (out_channels, 3, 3, 3, in_channels),
+            dtype=mx.float16,
+            key=mx.random.key(key + 1),
+        )
+        / 8
+    )
+    packed = quantize_weight(
+        weight,
+        bits=bits,
+        group_size=32 if fused else None,
+    )
     reference_weight = dequantize_weight(packed)
     x = SparseTensor(coords, feats)
+    relation = x.coord_manager.kernel_relation(x.coord_key, kernel_size=3)
+    assert _relation_exec._can_use_sorted_quantized_implicit_gemm(
+        feats, packed, relation
+    )
 
     actual = conv3d(x, packed, kernel_size=3)
     expected = conv3d(x, reference_weight, kernel_size=3)
+    mx.eval(actual.feats, expected.feats)
+
+    assert bool(
+        mx.allclose(actual.feats, expected.feats, rtol=3e-2, atol=2e-2)
+    )
+
+
+@pytest.mark.parametrize('bits', [4, 8])
+@pytest.mark.parametrize('kind', ('forward', 'transposed', 'generative'))
+@pytest.mark.parametrize(
+    ('in_channels', 'out_channels'),
+    ((16, 16), (16, 128), (128, 16), (128, 128)),
+)
+def test_sorted_quantized_implicit_gemm_k8_channel_edges(
+    selected_backend,
+    bits: int,
+    kind: str,
+    in_channels: int,
+    out_channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('TensorOps quantized convolution is Metal-only')
+    rows = 96
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis * 2, zeros, zeros), axis=1)
+    key = in_channels * 1000 + out_channels + 7
+    feats = mx.random.normal(
+        (rows, in_channels),
+        dtype=mx.float16,
+        key=mx.random.key(key),
+    )
+    weight = (
+        mx.random.normal(
+            (out_channels, 2, 2, 2, in_channels),
+            dtype=mx.float16,
+            key=mx.random.key(key + 1),
+        )
+        / 8
+    )
+    packed = quantize_weight(weight, bits=bits)
+    reference_weight = dequantize_weight(packed)
+    x = SparseTensor(coords, feats, stride=2 if kind != 'forward' else 1)
+    if kind == 'forward':
+        relation = x.coord_manager.kernel_relation(
+            x.coord_key, kernel_size=2
+        )
+        assert _relation_exec._can_use_sorted_quantized_implicit_gemm(
+            feats, packed, relation
+        )
+
+    def execute(features, weight):
+        source = SparseTensor(
+            coords,
+            features,
+            stride=2 if kind != 'forward' else 1,
+        )
+        if kind == 'transposed':
+            return conv_transpose3d(source, weight, kernel_size=2, stride=1)
+        if kind == 'generative':
+            return generative_conv_transpose3d(
+                source, weight, kernel_size=2, stride=1
+            )
+        return conv3d(source, weight, kernel_size=2)
+
+    actual = execute(feats, packed)
+    expected = execute(feats, reference_weight)
     mx.eval(actual.feats, expected.feats)
 
     assert bool(
@@ -851,6 +1581,46 @@ def test_sorted_implicit_gemm_direct_reference_matches_classic(
 
     sorted_automatic = automatic[reorder_rows].astype(mx.float32)
     assert float(mx.max(mx.abs(sorted_automatic - direct)).item()) <= 0.003
+
+
+@pytest.mark.parametrize('in_channels', TENSOR_OP_CHANNELS)
+@pytest.mark.parametrize('out_channels', TENSOR_OP_CHANNELS)
+def test_sorted_direct_general_matches_tensorops_channel_matrix(
+    selected_backend,
+    in_channels: int,
+    out_channels: int,
+) -> None:
+    if selected_backend.name != 'metal':
+        pytest.skip('sorted direct Metal fallback is Metal-only')
+    rows = 96
+    axis = mx.arange(rows, dtype=mx.int32)
+    zeros = mx.zeros((rows,), dtype=mx.int32)
+    coords = mx.stack((zeros, axis, zeros, zeros), axis=1)
+    feats = mx.random.normal(
+        (rows, in_channels),
+        dtype=mx.float16,
+        key=mx.random.key(in_channels * 1000 + out_channels),
+    )
+    weight = mx.random.normal(
+        (out_channels, 3, 3, 3, in_channels),
+        dtype=mx.float16,
+        key=mx.random.key(in_channels * 1000 + out_channels + 1),
+    )
+    x = SparseTensor(coords, feats)
+    relation = x.coord_manager.kernel_relation(x.coord_key, kernel_size=3)
+    automatic = conv3d(x, weight, kernel_size=3).feats
+    direct = sparse_conv_features_sorted_direct_reference_from_relation(
+        x.feats,
+        weight,
+        relation,
+    )
+    mx.eval(automatic, direct)
+
+    scale = max(1.0, float(mx.max(mx.abs(automatic)).item()))
+    error = float(
+        mx.max(mx.abs(automatic.astype(mx.float32) - direct)).item()
+    )
+    assert error <= 5e-3 * scale
 
 
 def test_sorted_implicit_gemm_preserves_convolution_autodiff_contract(
@@ -910,14 +1680,14 @@ def test_conv3d_automatic_dispatch_falls_back_for_unsupported_igemm_shape(
         [[0, index, 0, 0] for index in range(32)],
         dtype=mx.int32,
     )
-    feats = mx.ones((32, 16), dtype=mx.float16)
-    weight = mx.ones((16, 3, 3, 3, 16), dtype=mx.float16) / 16
+    feats = mx.ones((32, 48), dtype=mx.float16)
+    weight = mx.ones((48, 3, 3, 3, 48), dtype=mx.float16) / 48
     x = SparseTensor(coords, feats)
 
     out = conv3d(x, weight, kernel_size=3)
     mx.eval(out.feats)
 
-    assert out.feats.shape == (32, 16)
+    assert out.feats.shape == (32, 48)
     assert out.feats.dtype == mx.float16
 
 
