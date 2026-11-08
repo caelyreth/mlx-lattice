@@ -7,7 +7,7 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-template <int bits, int in_channels, int out_channels>
+template <int in_channels, int out_channels, int tile_channels>
 inline void sparse_quantized_tensor_impl(
     device const half* feats,
     device half* dequantized_weights,
@@ -21,9 +21,7 @@ inline void sparse_quantized_tensor_impl(
     uint tid
 ) {
     constexpr int tile_rows = 64;
-    constexpr int tile_channels = 32;
     constexpr int thread_count = 128;
-    (void)bits;
 
     int co_base = int(group_id.x) * tile_channels;
     int row_start = int(group_id.y) * tile_rows;
@@ -104,7 +102,7 @@ inline void sparse_quantized_tensor_impl(
     }
 }
 
-template <int bits, int in_channels, int out_channels>
+template <int in_channels, int out_channels, int tile_channels>
 inline void sparse_quantized_tensor_kernel(
     device const half* feats,
     device half* dequantized_weights,
@@ -117,7 +115,7 @@ inline void sparse_quantized_tensor_kernel(
     uint2 group_id,
     uint tid
 ) {
-    sparse_quantized_tensor_impl<bits, in_channels, out_channels>(
+    sparse_quantized_tensor_impl<in_channels, out_channels, tile_channels>(
         feats,
         dequantized_weights,
         sorted_kv_out_in_map,
@@ -131,221 +129,56 @@ inline void sparse_quantized_tensor_kernel(
     );
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b4_cin32_cout32(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 32];
-    sparse_quantized_tensor_kernel<4, 32, 32>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
+#define QUANTIZED_TENSOR_KERNEL_NAME(IN, OUT) \
+    sparse_quantized_tensor_f16_cin##IN##_cout##OUT
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b8_cin32_cout32(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 32];
-    sparse_quantized_tensor_kernel<8, 32, 32>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
+#define INSTANTIATE_QUANTIZED_TENSOR_KERNEL(IN, OUT, TILE)                 \
+    [[kernel, max_total_threads_per_threadgroup(128)]]                     \
+    void QUANTIZED_TENSOR_KERNEL_NAME(IN, OUT)(                            \
+        device const half* feats [[buffer(0)]],                            \
+        device half* dequantized_weights [[buffer(1)]],                    \
+        device const int* sorted_kv_out_in_map [[buffer(2)]],              \
+        device const int* tile_masks [[buffer(3)]],                        \
+        device const int* reorder_rows [[buffer(4)]],                      \
+        device half* out [[buffer(5)]],                                    \
+        constant const int& rows [[buffer(6)]],                            \
+        uint2 group_id [[threadgroup_position_in_grid]],                   \
+        uint tid [[thread_index_in_threadgroup]]                           \
+    ) {                                                                    \
+        threadgroup half lhs[64 * IN];                                     \
+        sparse_quantized_tensor_kernel<IN, OUT, TILE>(                     \
+            feats,                                                         \
+            dequantized_weights,                                           \
+            sorted_kv_out_in_map,                                          \
+            tile_masks,                                                    \
+            reorder_rows,                                                  \
+            out,                                                           \
+            lhs,                                                           \
+            rows,                                                          \
+            group_id,                                                      \
+            tid                                                            \
+        );                                                                 \
+    }
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b4_cin32_cout64(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 32];
-    sparse_quantized_tensor_kernel<4, 32, 64>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(16, 16, 16);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(16, 32, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(16, 64, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(16, 128, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(32, 16, 16);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(32, 32, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(32, 64, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(32, 128, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(64, 16, 16);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(64, 32, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(64, 64, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(64, 128, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(128, 16, 16);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(128, 32, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(128, 64, 32);
+INSTANTIATE_QUANTIZED_TENSOR_KERNEL(128, 128, 32);
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b8_cin32_cout64(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 32];
-    sparse_quantized_tensor_kernel<8, 32, 64>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
-
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b4_cin64_cout32(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 64];
-    sparse_quantized_tensor_kernel<4, 64, 32>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
-
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b8_cin64_cout32(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 64];
-    sparse_quantized_tensor_kernel<8, 64, 32>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
-
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b4_cin64_cout64(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 64];
-    sparse_quantized_tensor_kernel<4, 64, 64>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
-
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_tensor_f16_b8_cin64_cout64(
-    device const half* feats [[buffer(0)]],
-    device half* dequantized_weights [[buffer(1)]],
-    device const int* sorted_kv_out_in_map [[buffer(2)]],
-    device const int* tile_masks [[buffer(3)]],
-    device const int* reorder_rows [[buffer(4)]],
-    device half* out [[buffer(5)]],
-    constant const int& rows [[buffer(6)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    threadgroup half lhs[64 * 64];
-    sparse_quantized_tensor_kernel<8, 64, 64>(
-        feats,
-        dequantized_weights,
-        sorted_kv_out_in_map,
-        tile_masks,
-        reorder_rows,
-        out,
-        lhs,
-        rows,
-        group_id,
-        tid
-    );
-}
+#undef INSTANTIATE_QUANTIZED_TENSOR_KERNEL
+#undef QUANTIZED_TENSOR_KERNEL_NAME
 
 template <int bits>
 inline void sparse_quantized_dequantize_impl(

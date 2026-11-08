@@ -1,6 +1,7 @@
 #include "features/convolution/metal/sorted_igemm/quantized_runtime.h"
 
 #include <cstddef>
+#include <string>
 #include <stdexcept>
 
 #include "platform/metal/capabilities.h"
@@ -13,26 +14,16 @@ constexpr int kTileRows = 64;
 constexpr int kTileChannels = 32;
 
 #ifdef _METAL_
-const char* kernel_name(QuantizedSparseConvShape shape) {
-    if (shape.in_channels == 32 && shape.out_channels == 32) {
-        return shape.bits == 4 ? "sparse_quantized_igemm_f16_b4_cin32_cout32"
-                               : "sparse_quantized_igemm_f16_b8_cin32_cout32";
-    }
-    if (shape.in_channels == 32 && shape.out_channels == 64) {
-        return shape.bits == 4 ? "sparse_quantized_igemm_f16_b4_cin32_cout64"
-                               : "sparse_quantized_igemm_f16_b8_cin32_cout64";
-    }
-    if (shape.in_channels == 64 && shape.out_channels == 32) {
-        return shape.bits == 4 ? "sparse_quantized_igemm_f16_b4_cin64_cout32"
-                               : "sparse_quantized_igemm_f16_b8_cin64_cout32";
-    }
-    if (shape.in_channels == 64 && shape.out_channels == 64) {
-        return shape.bits == 4 ? "sparse_quantized_igemm_f16_b4_cin64_cout64"
-                               : "sparse_quantized_igemm_f16_b8_cin64_cout64";
-    }
-    throw std::invalid_argument(
-        "quantized implicit GEMM received an unsupported channel shape."
-    );
+std::string kernel_name(QuantizedSparseConvShape shape) {
+    return std::string("sparse_quantized_igemm_f16_b") +
+           std::to_string(shape.bits) + "_cin" +
+           std::to_string(shape.in_channels) + "_cout" +
+           std::to_string(shape.out_channels);
+}
+
+int tile_channels(QuantizedSparseConvShape shape) {
+    return shape.out_channels < kTileChannels ? shape.out_channels
+                                              : kTileChannels;
 }
 
 #endif
@@ -44,12 +35,16 @@ bool is_preferred(
     const mx::Stream& stream,
     const std::vector<mx::array>& inputs
 ) {
-    auto supported_channels =
-        (shape.in_channels == 32 || shape.in_channels == 64) &&
-        (shape.out_channels == 32 || shape.out_channels == 64);
-    return inputs.size() == 12 && shape.n_kernels == 27 &&
+    auto supported_channels = [](int channels) {
+        return channels == 16 || channels == 32 || channels == 64 ||
+               channels == 128;
+    };
+    return inputs.size() == 12 && shape.n_kernels >= 1 &&
+           shape.n_kernels <= 32 &&
            shape.storage_in_channels == shape.in_channels &&
-           shape.group_size <= shape.in_channels && supported_channels &&
+           shape.group_size <= shape.in_channels &&
+           supported_channels(shape.in_channels) &&
+           supported_channels(shape.out_channels) &&
            inputs[0].dtype() == mx::float16 &&
            tensor_ops::capability_tier(stream) !=
                tensor_ops::CapabilityTier::unavailable;
@@ -64,8 +59,8 @@ void encode(
 #ifdef _METAL_
     if (!is_preferred(shape, stream, inputs)) {
         throw std::invalid_argument(
-            "quantized implicit GEMM requires a sorted fp16 K=27 problem "
-            "with C_in and C_out in {32, 64}."
+            "quantized implicit GEMM requires a sorted fp16 K<=32 problem "
+            "with C_in and C_out in {16, 32, 64, 128}."
         );
     }
     auto sorted = make_temp<mx::float16_t>(
@@ -76,14 +71,18 @@ void encode(
 
     encoder.add_temporary(sorted);
 
-    auto contract = lattice_kernel(stream, kernel_name(shape), library);
+    auto name = kernel_name(shape);
+    auto contract = lattice_kernel(stream, name.c_str(), library);
     encoder.set_compute_pipeline_state(contract);
     bind_input_arrays(encoder, inputs, {0, 1, 2, 3, 9, 11});
     encoder.set_output_array(sorted, 6);
     set_bytes_range(encoder, 7, shape.out_capacity, shape.group_size);
     encoder.dispatch_threadgroups(
         MTL::Size(
-            static_cast<size_t>(shape.out_channels / kTileChannels),
+            static_cast<size_t>(
+                (shape.out_channels + tile_channels(shape) - 1) /
+                tile_channels(shape)
+            ),
             static_cast<size_t>(
                 (shape.out_capacity + kTileRows - 1) / kTileRows
             ),

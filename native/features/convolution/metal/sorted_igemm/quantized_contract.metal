@@ -8,7 +8,7 @@
 using namespace metal;
 using namespace mlx::steel;
 
-template <int bits, int in_channels, int out_channels>
+template <int bits, int in_channels, int out_channels, int tile_channels>
 inline void sparse_quantized_igemm_impl(
     device const half* feats,
     device const uint* weights,
@@ -27,7 +27,6 @@ inline void sparse_quantized_igemm_impl(
     uint simd_lane_id
 ) {
     constexpr int tile_rows = 64;
-    constexpr int tile_channels = 32;
     constexpr int thread_count = 128;
     constexpr int lhs_stride = in_channels + 8;
     constexpr int rhs_stride = tile_channels + 8;
@@ -109,7 +108,7 @@ inline void sparse_quantized_igemm_impl(
     );
 }
 
-template <int bits, int in_channels, int out_channels>
+template <int bits, int in_channels, int out_channels, int tile_channels>
 inline void sparse_quantized_igemm_kernel(
     device const half* feats,
     device const uint* weights,
@@ -127,7 +126,11 @@ inline void sparse_quantized_igemm_kernel(
     uint simd_group_id,
     uint simd_lane_id
 ) {
-    sparse_quantized_igemm_impl<bits, in_channels, out_channels>(
+    sparse_quantized_igemm_impl<
+        bits,
+        in_channels,
+        out_channels,
+        tile_channels>(
         feats,
         weights,
         scales,
@@ -146,301 +149,71 @@ inline void sparse_quantized_igemm_kernel(
     );
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b4_cin32_cout32(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (32 + 8)];
-    threadgroup half rhs[32 * (32 + 8)];
-    sparse_quantized_igemm_kernel<4, 32, 32>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
+#define QUANTIZED_IGEMM_KERNEL_NAME(BITS, IN, OUT) \
+    sparse_quantized_igemm_f16_b##BITS##_cin##IN##_cout##OUT
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b8_cin32_cout32(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (32 + 8)];
-    threadgroup half rhs[32 * (32 + 8)];
-    sparse_quantized_igemm_kernel<8, 32, 32>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
+#define INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, IN, OUT, TILE)            \
+    [[kernel, max_total_threads_per_threadgroup(128)]]                     \
+    void QUANTIZED_IGEMM_KERNEL_NAME(BITS, IN, OUT)(                       \
+        device const half* feats [[buffer(0)]],                            \
+        device const uint* weights [[buffer(1)]],                          \
+        device const half* scales [[buffer(2)]],                           \
+        device const half* biases [[buffer(3)]],                           \
+        device const int* sorted_kv_out_in_map [[buffer(4)]],              \
+        device const int* tile_masks [[buffer(5)]],                        \
+        device half* sorted_out [[buffer(6)]],                             \
+        constant const int& rows [[buffer(7)]],                            \
+        constant const int& group_size [[buffer(8)]],                      \
+        uint2 group_id [[threadgroup_position_in_grid]],                   \
+        uint tid [[thread_index_in_threadgroup]],                          \
+        uint simd_group_id [[simdgroup_index_in_threadgroup]],             \
+        uint simd_lane_id [[thread_index_in_simdgroup]]                    \
+    ) {                                                                    \
+        threadgroup half lhs[64 * (IN + 8)];                               \
+        threadgroup half rhs[IN * (TILE + 8)];                             \
+        sparse_quantized_igemm_kernel<BITS, IN, OUT, TILE>(                \
+            feats,                                                         \
+            weights,                                                       \
+            scales,                                                        \
+            biases,                                                        \
+            sorted_kv_out_in_map,                                          \
+            tile_masks,                                                    \
+            sorted_out,                                                    \
+            lhs,                                                           \
+            rhs,                                                           \
+            rows,                                                          \
+            group_size,                                                    \
+            group_id,                                                      \
+            tid,                                                           \
+            simd_group_id,                                                 \
+            simd_lane_id                                                   \
+        );                                                                 \
+    }
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b4_cin32_cout64(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (32 + 8)];
-    threadgroup half rhs[32 * (32 + 8)];
-    sparse_quantized_igemm_kernel<4, 32, 64>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
+#define INSTANTIATE_QUANTIZED_IGEMM_BITS(BITS)                             \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 16, 16, 16);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 16, 32, 32);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 16, 64, 32);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 16, 128, 32);                 \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 32, 16, 16);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 32, 32, 32);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 32, 64, 32);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 32, 128, 32);                 \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 64, 16, 16);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 64, 32, 32);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 64, 64, 32);                  \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 64, 128, 32);                 \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 128, 16, 16);                 \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 128, 32, 32);                 \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 128, 64, 32);                 \
+    INSTANTIATE_QUANTIZED_IGEMM_KERNEL(BITS, 128, 128, 32)
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b8_cin32_cout64(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (32 + 8)];
-    threadgroup half rhs[32 * (32 + 8)];
-    sparse_quantized_igemm_kernel<8, 32, 64>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
+INSTANTIATE_QUANTIZED_IGEMM_BITS(4);
+INSTANTIATE_QUANTIZED_IGEMM_BITS(8);
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b4_cin64_cout32(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (64 + 8)];
-    threadgroup half rhs[64 * (32 + 8)];
-    sparse_quantized_igemm_kernel<4, 64, 32>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
-
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b8_cin64_cout32(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (64 + 8)];
-    threadgroup half rhs[64 * (32 + 8)];
-    sparse_quantized_igemm_kernel<8, 64, 32>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
-
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b4_cin64_cout64(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (64 + 8)];
-    threadgroup half rhs[64 * (32 + 8)];
-    sparse_quantized_igemm_kernel<4, 64, 64>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
-
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void sparse_quantized_igemm_f16_b8_cin64_cout64(
-    device const half* feats [[buffer(0)]],
-    device const uint* weights [[buffer(1)]],
-    device const half* scales [[buffer(2)]],
-    device const half* biases [[buffer(3)]],
-    device const int* sorted_kv_out_in_map [[buffer(4)]],
-    device const int* tile_masks [[buffer(5)]],
-    device half* sorted_out [[buffer(6)]],
-    constant const int& rows [[buffer(7)]],
-    constant const int& group_size [[buffer(8)]],
-    uint2 group_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]
-) {
-    threadgroup half lhs[64 * (64 + 8)];
-    threadgroup half rhs[64 * (32 + 8)];
-    sparse_quantized_igemm_kernel<8, 64, 64>(
-        feats,
-        weights,
-        scales,
-        biases,
-        sorted_kv_out_in_map,
-        tile_masks,
-        sorted_out,
-        lhs,
-        rhs,
-        rows,
-        group_size,
-        group_id,
-        tid,
-        simd_group_id,
-        simd_lane_id
-    );
-}
+#undef INSTANTIATE_QUANTIZED_IGEMM_BITS
+#undef INSTANTIATE_QUANTIZED_IGEMM_KERNEL
+#undef QUANTIZED_IGEMM_KERNEL_NAME
 
 [[kernel]] void sparse_quantized_igemm_reorder_f16(
     device const half* sorted [[buffer(0)]],
