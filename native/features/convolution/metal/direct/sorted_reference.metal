@@ -136,3 +136,82 @@ void row_stationary_direct_packedw_c64_m64(
             half4(acc[co + 0], acc[co + 1], acc[co + 2], acc[co + 3]);
     }
 }
+
+template <typename Element>
+[[kernel]]
+void row_stationary_direct_sorted_general(
+    device const Element* feats [[buffer(0)]],
+    device const Element* weights_kci_co [[buffer(1)]],
+    device const int* sorted_out_in_map [[buffer(2)]],
+    device const int* reorder_rows [[buffer(3)]],
+    device const int* tile_masks [[buffer(4)]],
+    device Element* out [[buffer(5)]],
+    constant const int& rows [[buffer(6)]],
+    constant const int& store_sorted [[buffer(7)]],
+    constant const int& n_kernels [[buffer(8)]],
+    constant const int& in_channels [[buffer(9)]],
+    constant const int& out_channels [[buffer(10)]],
+    uint elem [[thread_position_in_grid]]
+) {
+    const int total = rows * out_channels;
+    if (elem >= uint(total)) {
+        return;
+    }
+
+    const int sorted_row = int(elem) / out_channels;
+    const int co = int(elem) - sorted_row * out_channels;
+    float accumulator = 0.0F;
+    const int map_base = sorted_row * n_kernels;
+    for (int kv = 0; kv < n_kernels; ++kv) {
+        const int in_row = sorted_out_in_map[map_base + kv];
+        if (in_row < 0) {
+            continue;
+        }
+        const int feat_base = in_row * in_channels;
+        const int weight_base = kv * in_channels * out_channels + co;
+        for (int ci = 0; ci < in_channels; ++ci) {
+            accumulator += float(feats[feat_base + ci]) *
+                           float(
+                               weights_kci_co
+                                   [weight_base + ci * out_channels]
+                           );
+        }
+    }
+
+    const int out_row =
+        store_sorted != 0 ? sorted_row : reorder_rows[sorted_row];
+    out[out_row * out_channels + co] = Element(accumulator);
+    (void)tile_masks;
+}
+
+template [[host_name("row_stationary_direct_sorted_general_f16")]]
+[[kernel]] void row_stationary_direct_sorted_general<half>(
+    device const half* feats [[buffer(0)]],
+    device const half* weights_kci_co [[buffer(1)]],
+    device const int* sorted_out_in_map [[buffer(2)]],
+    device const int* reorder_rows [[buffer(3)]],
+    device const int* tile_masks [[buffer(4)]],
+    device half* out [[buffer(5)]],
+    constant const int& rows [[buffer(6)]],
+    constant const int& store_sorted [[buffer(7)]],
+    constant const int& n_kernels [[buffer(8)]],
+    constant const int& in_channels [[buffer(9)]],
+    constant const int& out_channels [[buffer(10)]],
+    uint elem [[thread_position_in_grid]]
+);
+
+template [[host_name("row_stationary_direct_sorted_general_f32")]]
+[[kernel]] void row_stationary_direct_sorted_general<float>(
+    device const float* feats [[buffer(0)]],
+    device const float* weights_kci_co [[buffer(1)]],
+    device const int* sorted_out_in_map [[buffer(2)]],
+    device const int* reorder_rows [[buffer(3)]],
+    device const int* tile_masks [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant const int& rows [[buffer(6)]],
+    constant const int& store_sorted [[buffer(7)]],
+    constant const int& n_kernels [[buffer(8)]],
+    constant const int& in_channels [[buffer(9)]],
+    constant const int& out_channels [[buffer(10)]],
+    uint elem [[thread_position_in_grid]]
+);

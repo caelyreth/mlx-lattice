@@ -39,7 +39,8 @@ int partition_count(SparseConvShape shape) {
 
 bool supports(SparseConvShape shape) {
     auto supported_channels = [](int channels) {
-        return channels == 16 || channels == 32 || channels == 64;
+        return channels == 16 || channels == 32 || channels == 64 ||
+               channels == 128;
     };
     return supported_channels(shape.in_channels) &&
            supported_channels(shape.out_channels) && shape.n_kernels >= 16;

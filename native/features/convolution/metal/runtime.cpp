@@ -365,25 +365,55 @@ void encode_sorted_direct(
     const mx::array& tile_masks,
     mx::array& out
 ) {
+    auto fp16 = feats.dtype() == mx::float16;
+    auto fp32 = feats.dtype() == mx::float32;
     auto supported_channels =
         shape.in_channels == shape.out_channels &&
         (shape.in_channels == 32 || shape.in_channels == 64);
-    if (feats.dtype() != mx::float16 || weights.dtype() != mx::float16 ||
+    if ((!fp16 && !fp32) || weights.dtype() != feats.dtype() ||
         sorted_out_in_map.dtype() != mx::int32 ||
         reorder_rows.dtype() != mx::int32 || tile_masks.dtype() != mx::int32 ||
-        shape.weight_layout != 0 || !supported_channels ||
-        shape.n_kernels != 27 || weights.ndim() != 3 ||
+        shape.weight_layout != 0 || weights.ndim() != 3 ||
         stride_i32(feats, 1) != 1 || stride_i32(weights, 2) != 1 ||
         stride_i32(weights, 1) != shape.out_channels ||
         stride_i32(weights, 0) != shape.in_channels * shape.out_channels) {
         throw std::invalid_argument(
-            "sorted direct conv supports only contiguous fp16 mapped "
-            "weights with K=27 and Cin=Cout in {32, 64}."
+            "sorted direct conv requires contiguous fp16/fp32 mapped weights."
         );
     }
 
     auto library = lattice_library(stream);
     auto& encoder = command_encoder(stream);
+    if (!fp16 || !supported_channels || shape.n_kernels != 27) {
+        auto kernel = lattice_kernel(
+            stream,
+            fp16 ? "row_stationary_direct_sorted_general_f16"
+                 : "row_stationary_direct_sorted_general_f32",
+            library
+        );
+        encoder.set_compute_pipeline_state(kernel);
+        encoder.set_input_array(feats, 0);
+        encoder.set_input_array(weights, 1);
+        encoder.set_input_array(sorted_out_in_map, 2);
+        encoder.set_input_array(reorder_rows, 3);
+        encoder.set_input_array(tile_masks, 4);
+        encoder.set_output_array(out, 5);
+        set_bytes_range(encoder, 6, shape.out_capacity, shape.store_sorted);
+        set_bytes_range(
+            encoder,
+            8,
+            shape.n_kernels,
+            shape.in_channels,
+            shape.out_channels
+        );
+        dispatch_1d(
+            encoder,
+            kernel,
+            static_cast<size_t>(shape.out_capacity) *
+                static_cast<size_t>(shape.out_channels)
+        );
+        return;
+    }
     auto kernel = lattice_kernel(
         stream,
         shape.in_channels == 32 ? "row_stationary_direct_packedw_c32_m64"
