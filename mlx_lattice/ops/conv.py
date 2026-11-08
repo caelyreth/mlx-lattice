@@ -20,8 +20,10 @@ from mlx_lattice.core.types import Triple
 from mlx_lattice.ops._projection import feature_projection
 from mlx_lattice.ops._quantized import quantized_matmul
 from mlx_lattice.ops._relation_exec import (
+    _can_use_sorted_view,
     sparse_conv_features_from_implicit_gemm_view,
     sparse_conv_features_from_relation,
+    sparse_conv_features_sorted_from_view,
     sparse_conv_normalization_denominator_from_relation,
     sparse_quantized_conv_features_from_relation,
 )
@@ -684,11 +686,20 @@ def _target_transposed_conv(
         padding=spec.padding,
         dilation=spec.dilation,
     )
-    feats = sparse_conv_features_from_implicit_gemm_view(
-        x.feats,
-        weight,
-        view.out_in_map,
-    )
+    if mx.default_device().type == mx.gpu and _can_use_sorted_view(
+        x.feats, weight, view
+    ):
+        feats = sparse_conv_features_sorted_from_view(
+            x.feats,
+            weight,
+            view,
+        )
+    else:
+        feats = sparse_conv_features_from_implicit_gemm_view(
+            x.feats,
+            weight,
+            view.out_in_map,
+        )
     return SparseTensor(
         x.coord_manager.coords(target_key),
         _with_bias(feats, bias),

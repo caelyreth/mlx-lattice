@@ -78,6 +78,10 @@ class RelationImplicitGemmView:
     out_in_map: mx.array
     row_masks: mx.array
 
+    def sorted(self) -> RelationSortedImplicitGemmView:
+        """Return the tile-sorted execution view for ``K <= 32``."""
+        return _sorted_implicit_gemm_view(self)
+
     def __post_init__(self) -> None:
         if self.out_in_map.ndim != 2:
             raise ValueError('out_in_map must have shape (Nout, K).')
@@ -135,6 +139,38 @@ class RelationSortedImplicitGemmView:
             raise ValueError(
                 'reorder_rows must have one row per sorted_out_in_map row.'
             )
+
+
+def _sorted_implicit_gemm_view(
+    view: RelationImplicitGemmView,
+) -> RelationSortedImplicitGemmView:
+    if view.row_masks.shape[1] != 1:
+        raise ValueError(
+            'sorted implicit GEMM view currently supports K <= 32.'
+        )
+    row_masks = view.row_masks[:, 0]
+    sorted_rows = mx.argsort(row_masks).astype(mx.int32)
+    sorted_out_in_map = view.out_in_map[sorted_rows]
+    sorted_kv_out_in_map = mx.contiguous(mx.transpose(sorted_out_in_map))
+    # Tile masks are the OR of each 16-row group's kernel bitmask, laid
+    # out as 4 words per 64-row tile. Build them as a shaped tree
+    # reduction rather than a Python loop over row offsets: the loop form
+    # emitted ~576 MLX ops regardless of row count, which dominated
+    # map-build time with launch overhead (a fixed ~1.3 ms at N=600k).
+    rows = int(view.out_in_map.shape[0])
+    tile_count = (rows + 63) // 64
+    padded = mx.pad(row_masks[sorted_rows], (0, tile_count * 64 - rows))
+    groups = mx.reshape(padded, (tile_count * 4, 16))
+    while groups.shape[1] > 1:
+        half = groups.shape[1] // 2
+        groups = mx.bitwise_or(groups[:, :half], groups[:, half:])
+    tile_masks = mx.reshape(groups, (-1,))
+    return RelationSortedImplicitGemmView(
+        sorted_out_in_map=sorted_out_in_map,
+        sorted_kv_out_in_map=sorted_kv_out_in_map,
+        reorder_rows=sorted_rows,
+        tile_masks=tile_masks,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,36 +509,7 @@ class KernelRelation:
             return sorted_view
 
         view = self.require_implicit_gemm()
-
-        if view.row_masks.shape[1] != 1:
-            raise ValueError(
-                'sorted implicit GEMM view currently supports K <= 32.'
-            )
-        row_masks = view.row_masks[:, 0]
-        sorted_rows = mx.argsort(row_masks).astype(mx.int32)
-        sorted_out_in_map = view.out_in_map[sorted_rows]
-        sorted_kv_out_in_map = mx.contiguous(
-            mx.transpose(sorted_out_in_map)
-        )
-        # Tile masks are the OR of each 16-row group's kernel bitmask, laid
-        # out as 4 words per 64-row tile. Build them as a shaped tree
-        # reduction rather than a Python loop over row offsets: the loop form
-        # emitted ~576 MLX ops regardless of row count, which dominated
-        # map-build time with launch overhead (a fixed ~1.3 ms at N=600k).
-        rows = int(view.out_in_map.shape[0])
-        tile_count = (rows + 63) // 64
-        padded = mx.pad(row_masks[sorted_rows], (0, tile_count * 64 - rows))
-        groups = mx.reshape(padded, (tile_count * 4, 16))
-        while groups.shape[1] > 1:
-            half = groups.shape[1] // 2
-            groups = mx.bitwise_or(groups[:, :half], groups[:, half:])
-        tile_masks = mx.reshape(groups, (-1,))
-        sorted_view = RelationSortedImplicitGemmView(
-            sorted_out_in_map=sorted_out_in_map,
-            sorted_kv_out_in_map=sorted_kv_out_in_map,
-            reorder_rows=sorted_rows,
-            tile_masks=tile_masks,
-        )
+        sorted_view = view.sorted()
         object.__setattr__(self, 'sorted_implicit_gemm', sorted_view)
         return sorted_view
 

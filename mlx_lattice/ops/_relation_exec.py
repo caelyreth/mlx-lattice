@@ -7,7 +7,10 @@ import mlx.core as mx
 
 from mlx_lattice._native import ext
 from mlx_lattice.core.quantized import QuantizedWeight
-from mlx_lattice.core.relations import KernelRelation
+from mlx_lattice.core.relations import (
+    KernelRelation,
+    RelationImplicitGemmView,
+)
 
 _PACKED_WEIGHT_CACHE: dict[
     int,
@@ -48,7 +51,20 @@ def sparse_quantized_conv_features_from_relation(
     sorted_kv_out_in_map = _empty_i32()
     reorder_rows = _empty_i32()
     tile_masks = _empty_i32()
-    if _can_use_sorted_quantized_implicit_gemm(feats, weight, relation):
+    use_sorted = _can_use_sorted_quantized_implicit_gemm(
+        feats, weight, relation
+    )
+    contract_in_channels = weight.in_channels
+    if use_sorted:
+        if int(feats.shape[1]) != weight.storage_in_channels:
+            feats = mx.pad(
+                feats,
+                [
+                    (0, 0),
+                    (0, weight.storage_in_channels - int(feats.shape[1])),
+                ],
+            )
+        contract_in_channels = weight.storage_in_channels
         view = relation.require_sorted_implicit_gemm()
         sorted_kv_out_in_map = view.sorted_kv_out_in_map
         reorder_rows = view.reorder_rows
@@ -68,7 +84,7 @@ def sparse_quantized_conv_features_from_relation(
         tile_masks,
         relation.n_out_capacity,
         relation.n_kernels,
-        weight.in_channels,
+        contract_in_channels,
         weight.out_channels,
         weight.storage_in_channels,
         weight.group_size,
@@ -86,14 +102,20 @@ def _can_use_sorted_quantized_implicit_gemm(
     weight: QuantizedWeight,
     relation: KernelRelation,
 ) -> bool:
+    channels = (16, 32, 64, 128)
     return (
-        relation.contract.kind in ('forward', 'target', 'submanifold')
+        mx.default_device().type == mx.gpu
+        and relation.contract.kind
+        in ('forward', 'target', 'submanifold', 'transposed', 'generative')
         and feats.dtype == mx.float16
-        and relation.n_kernels == 27
-        and weight.storage_in_channels == weight.in_channels
-        and weight.in_channels in (32, 64)
-        and weight.out_channels in (32, 64)
-        and weight.group_size <= weight.in_channels
+        and feats.ndim == 2
+        and relation.n_kernels is not None
+        and 1 <= relation.n_kernels <= 32
+        and weight.storage_in_channels >= weight.in_channels
+        and weight.storage_in_channels in channels
+        and weight.out_channels in channels
+        and weight.group_size <= weight.storage_in_channels
+        and int(feats.shape[1]) == weight.in_channels
     )
 
 
@@ -246,6 +268,115 @@ def sparse_conv_features_sorted_from_relation(
     )
 
 
+def _can_use_sorted_view(
+    feats: mx.array,
+    weight: mx.array,
+    view: RelationImplicitGemmView,
+) -> bool:
+    channels = (16, 32, 64, 128)
+    kernel_count = int(view.out_in_map.shape[1])
+    if mx.default_device().type != mx.gpu:
+        return False
+    if feats.dtype not in (mx.float16, mx.float32):
+        return False
+    if weight.dtype != feats.dtype:
+        return False
+    if feats.ndim != 2 or int(feats.shape[1]) not in channels:
+        return False
+    if not 1 <= kernel_count <= 32 or weight.ndim not in (3, 5):
+        return False
+    in_channels = int(feats.shape[1])
+    if weight.ndim == 3:
+        return (
+            int(weight.shape[0]) == kernel_count
+            and int(weight.shape[1]) == in_channels
+            and int(weight.shape[2]) in channels
+        )
+    return (
+        int(weight.shape[0]) in channels
+        and int(weight.shape[1])
+        * int(weight.shape[2])
+        * int(weight.shape[3])
+        == kernel_count
+        and int(weight.shape[4]) == in_channels
+    )
+
+
+def sparse_conv_features_sorted_from_view(
+    feats: mx.array,
+    weight: mx.array,
+    view: RelationImplicitGemmView,
+) -> mx.array:
+    """Run an explicit relation view through sorted TensorOps execution."""
+    if not _can_use_sorted_view(feats, weight, view):
+        raise ValueError(
+            'sorted implicit GEMM is not supported for this relation view.'
+        )
+    sorted_view = view.sorted()
+    rows, kernel_count = (int(value) for value in view.out_in_map.shape)
+    empty = mx.array([], dtype=mx.int32)
+    counts = mx.array([0, rows], dtype=mx.int32)
+    row_offsets = mx.zeros((rows + 1,), dtype=mx.int32)
+
+    @mx.custom_function
+    def run(feature_values, weight_values):
+        return ext.sparse_conv_features_sorted_implicit_gemm(
+            feature_values,
+            mapped_conv_weight(weight_values),
+            sorted_view.sorted_out_in_map,
+            sorted_view.sorted_kv_out_in_map,
+            sorted_view.reorder_rows,
+            sorted_view.tile_masks,
+            empty,
+            empty,
+            empty,
+            counts,
+            row_offsets,
+            empty,
+            empty,
+            empty,
+            empty,
+            rows,
+            kernel_count,
+            False,
+        )
+
+    @run.vjp
+    def run_vjp(primals, cotangent, output):
+        del output
+        feature_values, weight_values = primals
+
+        def generic(features, weights):
+            return sparse_conv_features_from_implicit_gemm_view(
+                features, weights, view.out_in_map
+            )
+
+        _, gradients = mx.vjp(
+            generic,
+            [feature_values, weight_values],
+            [cotangent],
+        )
+        return gradients
+
+    @run.jvp
+    def run_jvp(primals, tangents):
+        def generic(features, weights):
+            return sparse_conv_features_from_implicit_gemm_view(
+                features, weights, view.out_in_map
+            )
+
+        _, tangent_outputs = mx.jvp(
+            generic,
+            list(primals),
+            list(tangents),
+        )
+        return tangent_outputs[0]
+
+    # The native primitive receives a mapped weight, while autodiff receives
+    # the public weight layout and evaluates through the generic gather.
+    return cast(mx.array, run(feats, weight))
+
+
 def sparse_conv_normalization_denominator_from_relation(
     unit_feats: mx.array,
     squared_weight: mx.array,
@@ -357,26 +488,40 @@ def _can_use_sorted_implicit_gemm(
     weight: mx.array,
     relation: KernelRelation,
 ) -> bool:
-    if relation.contract.kind not in ('forward', 'target', 'submanifold'):
+    if mx.default_device().type != mx.gpu:
         return False
-    if feats.dtype != mx.float16 or weight.dtype != mx.float16:
+    if relation.contract.kind not in (
+        'forward',
+        'target',
+        'submanifold',
+        'transposed',
+        'generative',
+    ):
         return False
-    if relation.n_kernels != 27:
+    if feats.dtype not in (mx.float16, mx.float32):
         return False
-    if feats.ndim != 2 or int(feats.shape[1]) not in (32, 64):
+    if weight.dtype != feats.dtype:
         return False
-    channels = int(feats.shape[1])
+    if relation.n_kernels is None or not 1 <= relation.n_kernels <= 32:
+        return False
+    channels = (16, 32, 64, 128)
+    if feats.ndim != 2 or int(feats.shape[1]) not in channels:
+        return False
+    in_channels = int(feats.shape[1])
     if weight.ndim == 3:
-        return int(weight.shape[0]) == 27 and tuple(weight.shape[1:]) == (
-            channels,
-            channels,
+        return (
+            int(weight.shape[0]) == relation.n_kernels
+            and int(weight.shape[1]) == in_channels
+            and int(weight.shape[2]) in channels
         )
-    return weight.ndim == 5 and tuple(weight.shape) == (
-        channels,
-        3,
-        3,
-        3,
-        channels,
+    return (
+        weight.ndim == 5
+        and int(weight.shape[0]) in channels
+        and int(weight.shape[1])
+        * int(weight.shape[2])
+        * int(weight.shape[3])
+        == relation.n_kernels
+        and int(weight.shape[4]) == in_channels
     )
 
 

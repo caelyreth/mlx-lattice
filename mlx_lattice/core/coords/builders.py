@@ -45,10 +45,15 @@ def build_relation_implicit_gemm_view(
 ) -> RelationImplicitGemmView:
     """Build the dense output-to-input map used by implicit-GEMM kernels."""
     contract = relation.contract
-    if contract.kind not in ('forward', 'target', 'submanifold'):
+    if contract.kind not in (
+        'forward',
+        'target',
+        'submanifold',
+        'transposed',
+        'generative',
+    ):
         raise ValueError(
-            'implicit GEMM view currently supports forward, target, and '
-            'submanifold relations.'
+            'unsupported relation kind for an implicit GEMM view.'
         )
     if (
         contract.source_coords is None
@@ -68,15 +73,28 @@ def build_relation_implicit_gemm_view(
             'kernel relation is missing output activity for implicit GEMM.'
         )
     offsets = _offset_array(contract.kernel_offsets)
-    out_in_map, row_masks = ext.build_relation_implicit_gemm_view(
-        contract.source_coords,
-        contract.source_active_rows,
-        contract.out_coords,
-        output_active,
-        offsets,
-        contract.stride,
-        contract.padding,
-    )
+    if contract.kind in ('transposed', 'generative'):
+        out_in_map, row_masks = (
+            ext.build_target_transposed_implicit_gemm_view(
+                contract.source_coords,
+                contract.source_active_rows,
+                contract.out_coords,
+                output_active,
+                offsets,
+                contract.stride,
+                contract.padding,
+            )
+        )
+    else:
+        out_in_map, row_masks = ext.build_relation_implicit_gemm_view(
+            contract.source_coords,
+            contract.source_active_rows,
+            contract.out_coords,
+            output_active,
+            offsets,
+            contract.stride,
+            contract.padding,
+        )
     return RelationImplicitGemmView(out_in_map, row_masks=row_masks)
 
 
